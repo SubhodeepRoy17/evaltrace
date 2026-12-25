@@ -3,7 +3,7 @@
 from collections import Counter
 from math import fsum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -15,6 +15,7 @@ from .diff import (
     percent_delta,
 )
 from .policy import Policy
+from .privacy import Redactor, Report
 from .schema import Cassette, load_json
 
 
@@ -39,10 +40,19 @@ class SuiteSummary(_Model):
     cost_delta_pct: float | None
 
 
-class SuiteReport(_Model):
+class SuiteReport(Report):
     passed: bool
     summary: SuiteSummary
     results: list[SuiteResult]
+
+    def _display_fields(self, safe: Redactor) -> dict[str, Any]:
+        # Nested DiffReports apply their own output policy during serialization.
+        return {
+            "results": [
+                row.model_copy(update={"filename": safe.text(row.filename)})
+                for row in self.results
+            ]
+        }
 
 
 def _files(directory: Path) -> dict[str, Path]:
@@ -51,11 +61,13 @@ def _files(directory: Path) -> dict[str, Path]:
     }
 
 
-def _load(path: Path) -> Cassette:
+def _load(path: Path, policy: Policy) -> Cassette:
     try:
         return load_json(path)
     except ValidationError as exc:
-        raise ValueError(f"Invalid cassette: {path}") from exc
+        raise ValueError(
+            f"Invalid cassette: {Redactor(policy.patterns).text(str(path))}"
+        ) from exc
 
 
 def compare_suite(baseline: Path, candidate: Path, policy: Policy) -> SuiteReport:
@@ -75,7 +87,7 @@ def compare_suite(baseline: Path, candidate: Path, policy: Policy) -> SuiteRepor
                 )
             )
             continue
-        left, right = _load(old[name]), _load(new[name])
+        left, right = _load(old[name], policy), _load(new[name], policy)
         report = diff_cassettes(left, right, policy)
         results.append(
             SuiteResult(
@@ -100,10 +112,10 @@ def compare_suite(baseline: Path, candidate: Path, policy: Policy) -> SuiteRepor
     )
     return SuiteReport(
         passed=summary.passed == summary.total, summary=summary, results=results
-    )
+    ).with_policy(policy)
 
 
-class UsageStats(_Model):
+class UsageStats(Report):
     cassettes: int
     calls: int
     average_latency_ms: float
@@ -111,6 +123,15 @@ class UsageStats(_Model):
     total_cost_usd: float
     tools: list[tuple[str, int]]
     hotspots: list[tuple[str, str, int]]
+
+    def _display_fields(self, safe: Redactor) -> dict[str, Any]:
+        return {
+            "tools": [(safe.text(name), count) for name, count in self.tools],
+            "hotspots": [
+                (safe.text(file), safe.text(tool), count)
+                for file, tool, count in self.hotspots
+            ],
+        }
 
 
 def collect_stats(path: Path, policy: Policy) -> UsageStats:
@@ -121,7 +142,7 @@ def collect_stats(path: Path, policy: Policy) -> UsageStats:
     tokens = 0
     costs, latencies, hotspots = [], [], []
     for file in paths:
-        cassette = _load(file)
+        cassette = _load(file, policy)
         tools.update(event.tool_name for event in cassette.events)
         tokens += cassette.metadata.total_tokens
         costs.append(cassette.metadata.total_cost_usd)
@@ -137,7 +158,7 @@ def collect_stats(path: Path, policy: Policy) -> UsageStats:
         total_cost_usd=fsum(costs),
         tools=tools.most_common(10),
         hotspots=sorted(hotspots, key=lambda row: -row[2]),
-    )
+    ).with_policy(policy)
 
 
 class RankedCandidate(_Model):
@@ -151,21 +172,39 @@ class RankedCandidate(_Model):
     failures: list[str]
 
 
-class Leaderboard(_Model):
+class Leaderboard(Report):
     baseline: str
     passed: bool
     best_candidate: str | None
     results: list[RankedCandidate]
+
+    def _display_fields(self, safe: Redactor) -> dict[str, Any]:
+        return {
+            "baseline": safe.text(self.baseline),
+            "best_candidate": safe.text(self.best_candidate)
+            if self.best_candidate is not None
+            else None,
+            "results": [
+                row.model_copy(
+                    update={
+                        "candidate": safe.text(row.candidate),
+                        "model": safe.text(row.model),
+                        "failures": [safe.failure(item) for item in row.failures],
+                    }
+                )
+                for row in self.results
+            ],
+        }
 
 
 def compare_many(baseline: Path, candidates: list[Path], policy: Policy) -> Leaderboard:
     """Rank by policy, cost, latency, then path without retaining full traces."""
     if not candidates:
         raise ValueError("Provide at least one candidate cassette")
-    reference = _load(baseline)
+    reference = _load(baseline, policy)
     rows = []
     for path in candidates:
-        candidate = _load(path)
+        candidate = _load(path, policy)
         report = diff_cassettes(reference, candidate, policy)
         rows.append(
             RankedCandidate(
@@ -192,4 +231,4 @@ def compare_many(baseline: Path, candidates: list[Path], policy: Policy) -> Lead
         passed=all(row.passed for row in rows),
         best_candidate=rows[0].candidate if rows[0].passed else None,
         results=rows,
-    )
+    ).with_policy(policy)

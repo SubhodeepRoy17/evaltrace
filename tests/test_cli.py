@@ -763,3 +763,55 @@ def test_compare_many_input_errors(baseline: str, tmp_path: Path) -> None:
         )
         assert result.exit_code == 2
         assert "private" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "fmt"),
+    [
+        (command, fmt)
+        for command in ("diff", "run", "compare-many")
+        for fmt in ("terminal", "markdown", "html", "json")
+        if (command, fmt) != ("compare-many", "html")
+    ],
+)
+def test_reports_mask_imported_traces(imported_traces, command: str, fmt: str) -> None:
+    left, right, secrets = imported_traces
+    if command == "run":
+        left, right = left.parent, right.parent
+    Path("evaltrace.yaml").rename("alternate.yaml")
+    result = runner.invoke(
+        app,
+        [command, str(left), str(right), "--format", fmt, "--policy", "alternate.yaml"],
+    )
+    assert result.exit_code == 1, result.output
+    assert "[REDACTED]" in result.output
+    assert all(secret not in result.output for secret in secrets)
+    if fmt == "json":
+        assert json.loads(result.output)["passed"] is False
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["inspect", "--full"],
+        ["stats"],
+        ["doctor", "--quiet"],
+        ["export", "--format", "jsonl"],
+        ["export", "--format", "mermaid"],
+    ],
+)
+def test_imported_trace_diagnostics_hide_secrets(
+    imported_traces, args: list[str]
+) -> None:
+    _, right, secrets = imported_traces
+    result = runner.invoke(app, [*args, str(right)])
+    assert result.exit_code == (1 if args[0] == "doctor" else 0), result.output
+    assert result.output and all(secret not in result.output for secret in secrets)
+    assert "newPass" in right.read_text()
+
+
+def test_invalid_cassette_input_is_not_echoed(baseline: str, tmp_path: Path) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"events": "sk-invalidInput"}')
+    result = runner.invoke(app, ["diff", baseline, str(bad)])
+    assert result.exit_code == 2 and "sk-invalidInput" not in result.output

@@ -324,3 +324,49 @@ def test_cli_fault_flags(
     for flags in (["--fault-type", kind], ["--fault-tool", "read"]):
         bad = runner.invoke(app, ["replay", *args, *flags])
         assert bad.exit_code == 2 and "together" in bad.output
+
+
+@pytest.mark.parametrize("mode", ["strict", "fuzzy"])
+def test_mismatch_scrubs_both_calls_and_unconsumed_events(
+    imported_traces, mode: str
+) -> None:
+    from evaltrace.schema import load_json, save_json
+
+    left, _, secrets = imported_traces
+    trace_data = load_json(left)
+    trace_data.events = trace_data.events[1:2]
+    save_json(trace_data, left)
+
+    @trace(name="tenant-456")
+    def lookup(payload: dict) -> None:
+        pytest.fail("unexpected live call")
+
+    for invoke in (True, False):
+        with pytest.raises(CassetteMismatchError) as caught, replay(left, mode):
+            if invoke:
+                lookup(
+                    {
+                        "password": "newPass",
+                        "contact": "person@example.org",
+                        "header": "Bearer rawToken",
+                    }
+                )
+        message = str(caught.value)
+        assert "Expected" in message and "Actual" in message and "[REDACTED]" in message
+        assert all(secret not in message for secret in secrets)
+
+
+def test_pii_masking_does_not_change_replay_matching(tmp_path: Path) -> None:
+    path = tmp_path / "calls.json"
+
+    @trace
+    def fetch(contact: str) -> str:
+        return contact
+
+    with record(path):
+        fetch("first@example.org")
+    with replay(path):
+        with pytest.raises(CassetteMismatchError) as caught:
+            fetch("second@example.org")
+        assert "example.org" not in str(caught.value)
+        assert fetch("first@example.org") == "first@example.org"

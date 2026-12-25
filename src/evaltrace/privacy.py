@@ -1,12 +1,74 @@
 """Shared sensitive-data checks for inspecting and sanitizing saved cassettes."""
 
+import json
+import math
 import re
 from collections.abc import Iterator
+from typing import Any, Self
 
-from pydantic import JsonValue
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    JsonValue,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
-from .recorder import _MASK, _private_key, _scrub_text
-from .schema import Cassette
+from .policy import Policy, project_policy
+from .schema import Cassette, ToolCallEvent
+
+_Patterns = tuple[re.Pattern[str], ...]
+_MASK = "[REDACTED]"
+_FIELD = r"(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|authorization|password|secret)"
+_private_key = re.compile(rf"(?:^|[_-]){_FIELD}$", re.I)
+_secret = re.compile(r"\bsk-[\w-]+|\bBearer\s+[\w.~+/=-]+", re.I)
+_assignment = re.compile(
+    rf"""(\b{_FIELD}["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}}]+)""", re.I
+)
+
+
+def _scrub_text(text: str, patterns: _Patterns) -> str:
+    text = _assignment.sub(r"\g<1>" + _MASK, _secret.sub(_MASK, text))
+    for pattern in patterns:
+        text = pattern.sub(_MASK, text)
+    return text
+
+
+def _scrub(value: Any, patterns: _Patterns) -> JsonValue:
+    if isinstance(value, BaseModel):
+        value = value.model_dump(mode="json")
+    if isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            return "[UNSERIALIZABLE]"
+        return {
+            _scrub_text(key, patterns): _MASK
+            if _private_key.search(key)
+            else _scrub(item, patterns)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_scrub(item, patterns) for item in value]
+    if isinstance(value, str):
+        return _scrub_text(value, patterns)
+    if value is None or isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    # Never consume a tool's iterator or call repr on opaque objects.
+    return "[UNSERIALIZABLE]"
+
+
+def redact(value: Any, *, patterns: _Patterns | None = None) -> JsonValue:
+    """Make a detached JSON snapshot, masking common credentials."""
+    if patterns is None:
+        patterns = project_policy().patterns
+    try:
+        return _scrub(value, patterns)
+    except Exception:
+        # Recursive objects and custom serializers must not break tool execution.
+        return "[UNSERIALIZABLE]"
+
 
 _CREDENTIAL_FIELD = re.compile(
     r"(?:^|[_-])(?:api[_-]?key|(?:access|refresh|auth|id)?[_-]?token|"
@@ -67,40 +129,121 @@ _PII_FIELD = re.compile(
 )
 
 
-def sanitize(cassette: Cassette, patterns: tuple[re.Pattern[str], ...]) -> Cassette:
-    """Redact payloads and free text while preserving schema keys and measurements."""
+class Redactor:
+    """Stronger output filtering, separate from the recorder's stable match keys."""
 
-    def text(value: str) -> str:
+    def __init__(self, patterns: _Patterns, *, reject_collisions: bool = False) -> None:
+        self.patterns = patterns
+        self.reject_collisions = reject_collisions
+
+    def text(self, value: str) -> str:
+        # Proxy cassettes store JSON-RPC errors as strings. Decode before
+        # masking so escaped characters and sensitive parent keys survive.
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                payload = json.loads(value)
+            except ValueError:
+                pass
+            else:
+                cleaned = self.clean(payload)
+                # Keep the original formatting when no fields changed. Running
+                # assignment regexes on JSON could strip quotes around a mask.
+                if cleaned == payload:
+                    return value
+                return json.dumps(cleaned, ensure_ascii=False)
         value = _PEM.sub(_MASK, value)
         value = _scrub_text(value, ())
-        for pattern in (_CREDENTIAL, *_PII.values(), *patterns):
+        for pattern in (_CREDENTIAL, *_PII.values(), *self.patterns):
             value = pattern.sub(_MASK, value)
         return value
 
-    def clean(value: JsonValue) -> JsonValue:
+    def failure(self, message: str) -> str:
+        # Apply even anchored custom patterns to names embedded in failure text.
+        prefix, _, detail = message.partition(": ")
+        if prefix in ("New tool", "Missing tool", "Loop"):
+            name, separator, suffix = (
+                detail.rpartition(" called ") if prefix == "Loop" else (detail, "", "")
+            )
+            message = f"{prefix}: {self.text(name)}{separator}{suffix}"
+        return self.text(message)
+
+    @staticmethod
+    def sensitive(key: str) -> bool:
+        return bool(
+            _private_key.search(key)
+            or _CREDENTIAL_FIELD.search(key)
+            or _PII_FIELD.search(key)
+        )
+
+    def clean(self, value: JsonValue) -> JsonValue:
         if isinstance(value, str):
-            return text(value)
+            return self.text(value)
         if isinstance(value, list):
-            return [clean(item) for item in value]
+            return [self.clean(item) for item in value]
         if isinstance(value, dict):
             result: dict[str, JsonValue] = {}
             for key, item in value.items():
-                safe = text(key)
+                safe = self.text(key)
                 if safe in result:
-                    raise ValueError("Redaction would merge distinct JSON keys")
-                sensitive = (
-                    _private_key.search(key)
-                    or _CREDENTIAL_FIELD.search(key)
-                    or _PII_FIELD.search(key)
+                    if self.reject_collisions:
+                        raise ValueError("Redaction would merge distinct JSON keys")
+                    # A preview can omit ambiguous values, never overwrite with raw data.
+                    result[safe] = _MASK
+                    continue
+                result[safe] = (
+                    _MASK
+                    if self.sensitive(key) and item is not None
+                    else self.clean(item)
                 )
-                result[safe] = _MASK if sensitive and item is not None else clean(item)
             return result
         return value
 
-    data = cassette.model_dump()
-    for field in ("model", "prompt_hash"):
-        data["metadata"][field] = text(data["metadata"][field])
-    for event in data["events"]:
-        for field in event.keys() - {"timestamp", "latency_ms"}:
-            event[field] = clean(event[field])
-    return Cassette.model_validate(data)
+    def event(self, event: ToolCallEvent) -> ToolCallEvent:
+        return event.model_copy(
+            update={
+                field: self.clean(getattr(event, field))
+                for field in ("id", "tool_name", "args", "result", "error", "metadata")
+            }
+        )
+
+
+def sanitize(cassette: Cassette, patterns: _Patterns) -> Cassette:
+    """Redact payloads and free text while preserving schema keys and measurements."""
+    safe = Redactor(patterns, reject_collisions=True)
+    metadata = cassette.metadata.model_copy(
+        update={
+            "model": safe.text(cassette.metadata.model),
+            "prompt_hash": safe.text(cassette.metadata.prompt_hash),
+        }
+    )
+    return cassette.model_copy(
+        update={
+            "metadata": metadata,
+            "events": [safe.event(event) for event in cassette.events],
+        }
+    )
+
+
+class Report(BaseModel):
+    """Keep raw values for analysis and use detached copies for presentation."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+    _patterns: _Patterns | None = PrivateAttr(default=None)
+
+    def with_policy(self, policy: Policy | None) -> Self:
+        if policy is not None:
+            self._patterns = policy.patterns
+        return self
+
+    def for_display(self) -> Self:
+        safe = Redactor(
+            project_policy().patterns if self._patterns is None else self._patterns
+        )
+        return self.model_copy(update=self._display_fields(safe))
+
+    def _display_fields(self, safe: Redactor) -> dict[str, Any]:
+        raise NotImplementedError
+
+    @model_serializer(mode="wrap", when_used="json")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return handler(self.for_display())

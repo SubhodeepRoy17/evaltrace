@@ -43,3 +43,47 @@ def candidate(tmp_path: Path) -> str:
 @pytest.fixture
 def repeated(tmp_path: Path) -> str:
     return _write_trace(tmp_path / "repeated.json", "gamma", 0.01, 100, 3)
+
+
+@pytest.fixture
+def imported_traces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, list[str]]:
+    """Real JSONL imports intentionally bypass the recorder's masking."""
+    import json
+    from evaltrace.adapters import import_jsonl
+
+    monkeypatch.chdir(tmp_path)
+    Path("evaltrace.yaml").write_text("custom_redaction_patterns: ['tenant-[0-9]+']\n")
+    log = tmp_path / "external.jsonl"
+    left, right = [tmp_path / side / "tenant-123.json" for side in ("old", "new")]
+    for path, password in [(left, "oldPass"), (right, "newPass")]:
+        row = {
+            "tool_name": "lookup",
+            "args": {"users": [{"password": {"value": password}}]},
+        }
+        extra = {
+            "tool_name": "sk-hiddenTool" if path == left else "tenant-456",
+            "args": {"nested": [{"password": "nestedPass", "note": "Bearer rawToken"}]},
+            "result": [{"api_key": "fieldKey", "contact": "person@example.org"}],
+            "metadata": {"sk-keyName": "sk-insideMeta"},
+        }
+        rows = [row, *([extra] * 3)]
+        rows[0]["_evaltrace"] = {"model": "sk-modelName"}
+        log.write_text("".join(json.dumps(item) + "\n" for item in rows))
+        save_json(import_jsonl(log), path)
+    secrets = [
+        "oldPass",
+        "newPass",
+        "nestedPass",
+        "rawToken",
+        "fieldKey",
+        "person@example.org",
+        "sk-hiddenTool",
+        "tenant-123",
+        "tenant-456",
+        "sk-keyName",
+        "sk-insideMeta",
+        "sk-modelName",
+    ]
+    return left, right, secrets

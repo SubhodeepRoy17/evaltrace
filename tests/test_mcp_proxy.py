@@ -113,7 +113,8 @@ def test_proxy_custom_redaction(tmp_path: Path, monkeypatch) -> None:
     path = tmp_path / "calls.json"
     log = tmp_path / "server.log"
     data = _SETUP + call(1, "echo", account="acct-123") + call(2, "fail")
-    proxy(log, data, "--record-path", path)
+    live = proxy(log, data, "--record-path", path)
+    assert "bad input" not in json.dumps(live)
     assert log.read_bytes() == data
     echo, fail = load_json(path).events
     assert echo.args["account"] == "[REDACTED]"
@@ -172,6 +173,12 @@ def remote() -> Iterator[tuple[str, list[tuple[str, str, dict, dict]]]]:
                 response["result"] = {"tools": []}
             elif row["params"]["name"] == "reject":
                 response["error"] = {"code": -32602, "message": "invalid", "data": [1]}
+            elif row["params"]["name"] == "sensitive":
+                response["error"] = {
+                    "code": -32602,
+                    "message": "Bearer rawToken",
+                    "data": [{"password": "nestedPass", "note": "tenant-456"}],
+                }
             elif row["params"]["name"] == "broken":
                 self.reply(502, b"private upstream error", "text/plain")
                 return
@@ -296,3 +303,56 @@ def test_http_replays_stdio_trace_and_forwards_discovery(
     ]
     assert messages[-2]["result"] == load_json(path).events[0].result
     assert messages[-1]["error"]["code"] == -32602
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+def test_mcp_errors_redact_imported_data(
+    imported_traces, remote, transport: str
+) -> None:
+    from evaltrace.schema import save_json
+
+    left, _, secrets = imported_traces
+    cassette = load_json(left)
+    event = cassette.events[1]
+    event.error = json.dumps(
+        {
+            "code": -32042,
+            "message": "Bearer rawToken",
+            "data": [{"password": "nestedPass", "info": "person@example.org"}],
+        }
+    )
+    event.args = {"contact": "person@example.org"}
+    cassette.events = [event]
+    save_json(cassette, left)
+    data = (
+        call(1, "tenant-456", password="newPass", user="other@example.org")
+        + call(2, event.tool_name, **event.args)
+        + call(3, "sk-hiddenTool")
+    )
+    url, requests = remote
+    if transport == "http":
+        messages = http_proxy(url, data, "--replay", str(left))
+        assert not requests
+    else:
+        messages = proxy(
+            left.parent / "server.log", _SETUP + data, "--replay-path", left
+        )
+    errors = {m["id"]: m["error"] for m in messages if "error" in m}
+    assert set(errors) == {1, 2, 3}
+    assert "mismatch" in errors[1]["message"] and errors[2]["code"] == -32042
+    assert errors[2]["data"][0]["password"] == "[REDACTED]"
+    assert all(
+        secret not in json.dumps(errors) for secret in [*secrets, "other@example.org"]
+    )
+
+
+def test_live_http_errors_scrub_nested_data(
+    remote, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("evaltrace.yaml").write_text("custom_redaction_patterns: ['tenant-[0-9]+']")
+    base, _ = remote
+    (reply,) = http_proxy(base, call(9, "sensitive"))
+    assert reply["id"] == 9 and reply["error"]["code"] == -32602
+    assert reply["error"]["data"] == [{"password": "[REDACTED]", "note": "[REDACTED]"}]
+    assert "rawToken" not in json.dumps(reply)

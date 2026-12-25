@@ -89,3 +89,54 @@ def test_cli_html_output(
     assert "<!DOCTYPE" not in result.output
     assert CliRunner().invoke(app, args).output.strip() == html
     assert CliRunner().invoke(app, [*args, "--output", "."]).exit_code == 2
+
+
+def test_imported_secrets_are_masked_after_comparison(imported_traces) -> None:
+    from evaltrace.formatters import (
+        format_terminal,
+        format_github_markdown,
+        format_json,
+    )
+
+    left, right, secrets = imported_traces
+    report = diff_cassettes(load_json(left), load_json(right))
+    raw = report.model_dump()
+    assert not report.passed and len(report.loops_detected) == 1
+    (change,) = report.arg_diffs
+    assert (change.before, change.after) == ("oldPass", "newPass")
+    for render in (format_terminal, format_github_markdown, format_html, format_json):
+        text = render(report)
+        assert "[REDACTED]" in text and "/users/0/password/value" in text
+        assert all(secret not in text for secret in secrets)
+    public = DiffReport.model_validate_json(report.model_dump_json())
+    assert public.arg_diffs[0].before == public.arg_diffs[0].after == "[REDACTED]"
+    assert report.model_dump() == raw
+
+
+def test_custom_pointer_keys_and_tool_names_are_redacted(baseline: str) -> None:
+    old = load_json(baseline)
+    new = old.model_copy(deep=True)
+    new.events[0].args["internal/name"] = "ok"
+    new.events.append(new.events[0].model_copy(update={"tool_name": "internal/name"}))
+    report = diff_cassettes(
+        old, new, Policy(custom_redaction_patterns=["^internal/name$"])
+    )
+    for output in (format_html(report), report.model_dump_json()):
+        assert "internal" not in output
+
+
+def test_nested_encoded_error_stays_valid_json(baseline: str) -> None:
+    import json
+    from evaltrace.schema import Cassette
+
+    trace = load_json(baseline)
+    trace.events[0].error = json.dumps(
+        {"data": [{"password": ["hidden", "alsoHidden"]}], "code": 123}
+    )
+    report = diff_cassettes(Cassette(), trace)
+    encoded = report.model_dump_json()
+    assert "hidden" not in encoded and "alsoHidden" not in encoded
+    error = json.loads(encoded)["added_calls"][0]["error"]
+    assert json.loads(error) == {"data": [{"password": "[REDACTED]"}], "code": 123}
+    restored = DiffReport.model_validate_json(encoded)
+    assert json.loads(restored.model_dump_json())["added_calls"][0]["error"] == error

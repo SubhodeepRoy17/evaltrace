@@ -13,7 +13,8 @@ from typing import Any, Literal
 from pydantic import JsonValue
 
 from .policy import FaultRule, Policy, filter_args, project_policy
-from .schema import Cassette, ToolCallEvent, load_json
+from .privacy import Redactor
+from .schema import Cassette, load_json
 
 _DEFAULT_VOLATILE = frozenset({"timestamp", "uuid", "request_id"})
 _ERROR_TYPES = {
@@ -72,24 +73,24 @@ def _canonical(args: dict[str, JsonValue]) -> str:
     return json.dumps(args, sort_keys=True, allow_nan=False)
 
 
-def _describe(event: ToolCallEvent) -> str:
-    return f"tool_name={event.tool_name!r}, args={_canonical(event.args)}"
+def _describe(name: str, args: dict[str, JsonValue], safe: Redactor) -> str:
+    return f"tool_name={safe.text(name)!r}, args={json.dumps(safe.clean(args), sort_keys=True)}"
 
 
-def _recorded_exception(error: str) -> Exception:
+def _recorded_exception(error: str, safe: Redactor) -> Exception:
     # Phase 1 stores only the exception name and text. Never import cassette types.
     name, separator, message = error.partition(": ")
     if not separator or name not in _ERROR_TYPES:
-        return RuntimeError(error)
+        return RuntimeError(safe.text(error))
     if name == "KeyError" and message.startswith(("'", '"')):
         # KeyError formats a single key with repr, including string quotes.
         try:
             key = ast.literal_eval(message)
         except (SyntaxError, ValueError):
-            return RuntimeError(error)
+            return RuntimeError(safe.text(error))
         if isinstance(key, str):
-            return KeyError(key)
-    return _ERROR_TYPES[name](message)
+            return KeyError(safe.text(key))
+    return _ERROR_TYPES[name](safe.text(message))
 
 
 class _Replayer:
@@ -106,6 +107,7 @@ class _Replayer:
         self.calls: Counter[str] = Counter()
         self.random = Random(seed)
         self.patterns = policy.patterns
+        self.safe = Redactor(self.patterns)
         self.paths = policy.ignore_fields if fuzzy else []
         self.remaining = deque(
             event.model_copy(
@@ -131,12 +133,13 @@ class _Replayer:
                 continue
             message = (
                 rule.message
-                or f"Injected {rule.error_type} for tool {tool_name!r} at call index {index}"
+                or f"Injected {rule.error_type} for tool {self.safe.text(tool_name)!r} at call index {index}"
             )
-            raise _FAULT_TYPES[rule.error_type](message)
+            raise _FAULT_TYPES[rule.error_type](self.safe.text(message))
 
     def call(self, tool_name: str, args: dict[str, JsonValue]) -> JsonValue:
-        actual = _canonical(filter_args(args, self.paths, self.ignored))
+        filtered = filter_args(args, self.paths, self.ignored)
+        actual = _canonical(filtered)
         for index, event in enumerate(self.remaining):
             if event.tool_name == tool_name and _canonical(event.args) == actual:
                 # Consume even failed calls. Repeated fuzzy matches use recording order.
@@ -144,7 +147,7 @@ class _Replayer:
                 if self.rules:
                     self._inject(tool_name)
                 if event.error is not None:
-                    raise _recorded_exception(event.error)
+                    raise _recorded_exception(event.error, self.safe)
                 return event.result
             if not self.fuzzy:
                 break
@@ -157,9 +160,9 @@ class _Replayer:
                 candidate = next(
                     (e for e in self.remaining if e.tool_name == tool_name), candidate
                 )
-            expected = _describe(candidate)
+            expected = _describe(candidate.tool_name, candidate.args, self.safe)
         raise CassetteMismatchError(
-            f"Expected {expected}\nActual tool_name={tool_name!r}, args={actual}"
+            f"Expected {expected}\nActual {_describe(tool_name, filtered, self.safe)}"
         )
 
 
@@ -205,8 +208,9 @@ def replay(
         yield
         # Avoid reporting a second failure if the caller handled a mismatch.
         if player.remaining and not player.mismatched:
+            event = player.remaining[0]
             raise CassetteMismatchError(
-                f"Expected {_describe(player.remaining[0])}\nActual <end of replay>"
+                f"Expected {_describe(event.tool_name, event.args, player.safe)}\nActual <end of replay>"
             )
     finally:
         _active_replay.reset(token)

@@ -35,7 +35,7 @@ from .formatters import (
 )
 from .mcp_proxy import run_proxy
 from .policy import project_policy
-from .privacy import sanitize, scan
+from .privacy import Redactor, sanitize, scan
 from .project import initialize
 from .recorder import record
 from .replayer import CassetteMismatchError, InjectedFault, replay
@@ -105,7 +105,7 @@ def record_agent(
         with record(cassette.resolve()):
             run_script(script, arguments or [])
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        typer.echo(f"Cannot record: {exc}", err=True)
+        typer.echo("Cannot record. Check paths and input files.", err=True)
         raise typer.Exit(2) from exc
 
 
@@ -150,8 +150,16 @@ def replay_agent(
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        typer.echo(f"Cannot replay: {exc}", err=True)
+        typer.echo("Cannot replay. Check paths and input files.", err=True)
         raise typer.Exit(2) from exc
+
+
+def _input_error(exc: Exception) -> str:
+    if isinstance(exc, (ValidationError, yaml.YAMLError)):
+        return "Check cassette and policy fields."
+    if isinstance(exc, OSError):
+        return exc.strerror or "File unavailable."
+    return str(exc) if type(exc) is ValueError else "Invalid input."
 
 
 def _write_report(content: str, output: Path | None, passed: bool) -> None:
@@ -161,7 +169,7 @@ def _write_report(content: str, output: Path | None, passed: bool) -> None:
         try:
             output.write_text(content, encoding="utf-8")
         except OSError as exc:
-            typer.echo(f"Cannot write report: {exc}", err=True)
+            typer.echo("Cannot write report. Check paths and input files.", err=True)
             raise typer.Exit(2) from exc
     raise typer.Exit(0 if passed else 1)
 
@@ -194,7 +202,7 @@ def diff(
             load_policy(policy) if policy else project_policy(),
         )
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        typer.echo(f"Cannot compare cassettes: {exc}", err=True)
+        typer.echo("Cannot compare cassettes. Check paths and input files.", err=True)
         raise typer.Exit(2) from exc
     render = {
         OutputFormat.terminal: format_terminal,
@@ -225,7 +233,7 @@ def run(
             load_policy(policy) if policy else project_policy(),
         )
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        typer.echo(f"Cannot compare suite: {exc}", err=True)
+        typer.echo(f"Cannot compare suite: {_input_error(exc)}", err=True)
         raise typer.Exit(2) from exc
     render = {
         OutputFormat.terminal: format_suite_terminal,
@@ -260,7 +268,7 @@ def compare_many_command(
             baseline, candidates, load_policy(policy) if policy else project_policy()
         )
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        typer.echo(f"Cannot compare candidates: {exc}", err=True)
+        typer.echo(f"Cannot compare candidates: {_input_error(exc)}", err=True)
         raise typer.Exit(2) from exc
     render = {
         LeaderboardFormat.terminal: format_leaderboard_terminal,
@@ -276,7 +284,7 @@ def stats(cassette_or_dir: Path) -> None:
     try:
         usage = collect_stats(cassette_or_dir, project_policy())
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        typer.echo(f"Cannot summarize cassettes: {exc}", err=True)
+        typer.echo(f"Cannot summarize cassettes: {_input_error(exc)}", err=True)
         raise typer.Exit(2) from exc
     typer.echo(format_stats(usage))
 
@@ -300,7 +308,7 @@ def proxy(
             command or [], url=url, record_path=record, replay_path=replay
         )
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        typer.echo(f"Cannot run proxy: {exc}", err=True)
+        typer.echo("Cannot run proxy. Check paths and input files.", err=True)
         raise typer.Exit(2) from exc
     raise typer.Exit(status)
 
@@ -326,7 +334,11 @@ def doctor(
 
     failed = False
     for path in cassette_paths:
-        prefix = f"{path}: " if quiet or len(cassette_paths) > 1 else ""
+        prefix = (
+            f"{Redactor(patterns).text(str(path))}: "
+            if quiet or len(cassette_paths) > 1
+            else ""
+        )
         try:
             cassette = load_json(path)
         except ValidationError as exc:
@@ -504,14 +516,14 @@ def export_trace(
 ) -> None:
     """Write JSONL or a Mermaid sequence diagram to stdout or a file."""
     try:
-        cassette = load_json(cassette_path)
+        cassette = sanitize(load_json(cassette_path), project_policy().patterns)
         render = export_jsonl if format == ExportFormat.jsonl else export_mermaid
         content = render(cassette)
         if output is None:
             typer.echo(content, nl=False)
         else:
             _replace_file(output, content)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, yaml.YAMLError) as exc:
         typer.echo(
             "Cannot export cassette. Check input and output paths and schema.", err=True
         )

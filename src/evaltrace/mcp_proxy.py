@@ -15,9 +15,11 @@ from threading import Thread
 from time import perf_counter_ns
 from typing import Any, BinaryIO
 
+import yaml
+
 from .mcp_http import HTTPTransport
 from .policy import project_policy
-from .recorder import redact
+from .privacy import Redactor, redact
 from .schema import Cassette, ToolCallEvent, load_json, save_json
 
 
@@ -42,11 +44,8 @@ class _Session:
     def __init__(
         self, record_path: str | Path | None, replay_path: str | Path | None
     ) -> None:
-        self.patterns = (
-            project_policy().patterns
-            if record_path is not None or replay_path is not None
-            else ()
-        )
+        self.patterns = project_policy().patterns
+        self.safe = Redactor(self.patterns)
         self.record_path = record_path
         self.recording = Cassette() if record_path is not None else None
         self.pending: dict[str | int, tuple[ToolCallEvent, int]] = {}
@@ -95,18 +94,23 @@ class _Session:
                 self.recording.events.append(event)
                 self.pending[rpc_id] = event, perf_counter_ns()
             return None
+        if "error" in reply:
+            reply["error"] = self.safe.clean(reply["error"])
         return json.dumps({"jsonrpc": "2.0", "id": rpc_id, **reply}).encode() + b"\n"
 
     def _play(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if not self.remaining:
-            return _error(f"Cassette mismatch: no recorded call left for {name}")
+            return _error(
+                f"Cassette mismatch: no recorded call left for {self.safe.text(name)}"
+            )
         event = self.remaining[0]
         # Compare JSON rather than Python values so true and 1 remain distinct.
         if event.tool_name != name or json.dumps(
             event.args, sort_keys=True
         ) != json.dumps(args, sort_keys=True):
             return _error(
-                f"Cassette mismatch: expected {event.tool_name} {event.args}, got {name} {args}"
+                f"Cassette mismatch: expected {self.safe.text(event.tool_name)} {self.safe.clean(event.args)}, "
+                f"got {self.safe.text(name)} {self.safe.clean(args)}"
             )
         self.remaining.popleft()
         if event.error is None:
@@ -120,10 +124,18 @@ class _Session:
             return {"error": error}
         return _error(event.error)
 
-    def response(self, line: bytes) -> None:
-        if not self.pending:
-            return
+    def response(self, line: bytes) -> bytes:
         message = _message(line)
+        if self.pending:
+            self._capture(message)
+        if "error" in message:
+            error = self.safe.clean(message["error"])
+            if error != message["error"]:
+                message["error"] = error
+                return json.dumps(message).encode() + b"\n"
+        return line
+
+    def _capture(self, message: dict[str, Any]) -> None:
         rpc_id = message.get("id")
         if "method" in message or type(rpc_id) not in (str, int):
             return
@@ -162,8 +174,7 @@ def _pump(process: subprocess.Popen[bytes], session: _Session) -> None:
         if from_server:
             if not line:
                 return
-            session.response(line)
-            _write(sys.stdout.buffer, line)
+            _write(sys.stdout.buffer, session.response(line))
         elif not line:
             process.stdin.close()  # Keep draining responses after client EOF.
         elif (reply := session.request(line)) is not None:
@@ -195,8 +206,7 @@ def _http_pump(transport: HTTPTransport, session: _Session) -> None:
         try:
             for message in transport.exchange(request, line):
                 response = json.dumps(message, allow_nan=False).encode() + b"\n"
-                session.response(response)
-                _write(sys.stdout.buffer, response)
+                _write(sys.stdout.buffer, session.response(response))
         except (OSError, HTTPException, ValueError):
             # Keep server bodies, credentials and query strings out of diagnostics.
             if "id" in request and "method" in request:
@@ -206,8 +216,7 @@ def _http_pump(transport: HTTPTransport, session: _Session) -> None:
                     **_error("MCP HTTP request failed"),
                 }
                 response = json.dumps(error).encode() + b"\n"
-                session.response(response)
-                _write(sys.stdout.buffer, response)
+                _write(sys.stdout.buffer, session.response(response))
             else:
                 print("MCP HTTP notification or response failed", file=sys.stderr)
 
@@ -264,12 +273,15 @@ def main() -> int:
         command = command[1:]
     if bool(command) == (options.url is not None):
         parser.error("Provide either --url or a server command after --")
-    return run_proxy(
-        command,
-        url=options.url,
-        record_path=options.record_path,
-        replay_path=options.replay_path,
-    )
+    try:
+        return run_proxy(
+            command,
+            url=options.url,
+            record_path=options.record_path,
+            replay_path=options.replay_path,
+        )
+    except (OSError, ValueError, yaml.YAMLError):
+        parser.error("Cannot run proxy. Check the server, cassette, and policy.")
 
 
 if __name__ == "__main__":

@@ -4,11 +4,12 @@ import json
 from collections import Counter, defaultdict, deque
 from decimal import Decimal
 from math import fsum
-from typing import Iterator, Literal
+from typing import Any, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from .policy import Policy as Policy, filter_args, load_policy as load_policy
+from .privacy import Redactor, Report, _MASK
 from .schema import Cassette, ToolCallEvent
 
 
@@ -44,7 +45,7 @@ class TimelineCall(_Model):
     failed: bool
 
 
-class DiffReport(_Model):
+class DiffReport(Report):
     passed: bool
     summary: str
     added_calls: list[ToolCallEvent]
@@ -57,6 +58,59 @@ class DiffReport(_Model):
     failures: list[str]
     baseline_timeline: list[TimelineCall] = Field(default_factory=list)
     candidate_timeline: list[TimelineCall] = Field(default_factory=list)
+
+    def _display_fields(self, safe: Redactor) -> dict[str, Any]:
+        def change(diff: ArgDiff) -> ArgDiff:
+            # A JSON Pointer may identify a leaf below a sensitive parent.
+            parts = [
+                key.replace("~1", "/").replace("~0", "~")
+                for key in diff.path.split("/")[1:]
+            ]
+            hidden = any(safe.sensitive(key) for key in parts)
+            path = "".join(
+                "/" + safe.text(key).replace("~", "~0").replace("/", "~1")
+                for key in parts
+            )
+            return diff.model_copy(
+                update={
+                    "tool_name": safe.text(diff.tool_name),
+                    "path": path,
+                    "before": _MASK
+                    if hidden and diff.before is not None
+                    else safe.clean(diff.before),
+                    "after": _MASK
+                    if hidden and diff.after is not None
+                    else safe.clean(diff.after),
+                }
+            )
+
+        return {
+            "summary": safe.text(self.summary),
+            "failures": [safe.failure(item) for item in self.failures],
+            "added_calls": [safe.event(e) for e in self.added_calls],
+            "removed_calls": [safe.event(e) for e in self.removed_calls],
+            "arg_diffs": [change(d) for d in self.arg_diffs],
+            "loops_detected": [
+                loop.model_copy(
+                    update={
+                        "tool_name": safe.text(loop.tool_name),
+                        "args": safe.clean(loop.args),
+                    }
+                )
+                for loop in self.loops_detected
+            ],
+            **{
+                field: [
+                    call.model_copy(update={"tool_name": safe.text(call.tool_name)})
+                    for call in getattr(self, field)
+                ]
+                for field in (
+                    "reordered_calls",
+                    "baseline_timeline",
+                    "candidate_timeline",
+                )
+            },
+        }
 
 
 def _canonical(args: dict[str, JsonValue]) -> str:
@@ -147,6 +201,7 @@ def diff_cassettes(
     baseline: Cassette, candidate: Cassette, policy: Policy | None = None
 ) -> DiffReport:
     """Compare calls using zero-based positions. Load YAML separately with load_policy()."""
+    supplied_policy = policy
     policy = policy or Policy()
 
     old = normalized_events(baseline, policy)
@@ -255,4 +310,4 @@ def diff_cassettes(
         cost_delta_pct=cost,
         latency_delta_pct=latency,
         failures=failures,
-    )
+    ).with_policy(supplied_policy)

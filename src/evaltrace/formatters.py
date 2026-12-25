@@ -51,6 +51,7 @@ def _sections(report: DiffReport) -> dict[str, list[str]]:
 
 def format_terminal(report: DiffReport) -> str:
     """Render the decision, metrics, and nonempty change groups."""
+    report = report.for_display()
     lines = [
         f"Evaltrace | {'PASS' if report.passed else 'FAIL'}",
         report.summary,
@@ -65,6 +66,7 @@ def format_terminal(report: DiffReport) -> str:
 
 def format_github_markdown(report: DiffReport) -> str:
     """Keep the decision visible and bound the size of each comment section."""
+    report = report.for_display()
     lines = [
         "## Evaltrace — " + ("PASS" if report.passed else "FAIL"),
         "",
@@ -162,6 +164,7 @@ def _argument_html(diff: ArgDiff) -> str:
 
 def format_html(report: DiffReport) -> str:
     """Render an offline report with native expandable argument changes."""
+    report = report.for_display()
     status = "PASS" if report.passed else "FAIL"
     badge = "badge" if report.passed else "badge failure"
     failures = ""
@@ -201,6 +204,7 @@ def format_json(report: DiffReport | SuiteReport | Leaderboard) -> str:
 
 
 def _suite_tables(report: SuiteReport) -> list[list[list[str]]]:
+    report = report.for_display()
     s = report.summary
     cost = "N/A" if s.total == s.missing else _percent(s.cost_delta_pct)
     totals = [
@@ -212,7 +216,8 @@ def _suite_tables(report: SuiteReport) -> list[list[list[str]]]:
         if row.report is None:
             detail = f"Missing {row.missing_side}"
         else:
-            detail = " / ".join(row.report.failures) or row.report.summary
+            display = row.report.for_display()
+            detail = " / ".join(display.failures) or display.summary
         cases.append([row.filename, row.status.upper(), detail])
     return [totals, cases]
 
@@ -254,6 +259,8 @@ def format_suite_markdown(report: SuiteReport) -> str:
 
 
 def _leaderboard_table(report: Leaderboard) -> list[list[str]]:
+    report = report.for_display()
+
     def label(text: str) -> str:
         return text if text.isprintable() else json.dumps(text)[1:-1]
 
@@ -320,6 +327,7 @@ def format_suite_html(report: SuiteReport) -> str:
 
 
 def format_stats(stats: UsageStats) -> str:
+    stats = stats.for_display()
     lines = [
         f"Cassettes: {stats.cassettes}",
         f"Tool calls: {stats.calls}",

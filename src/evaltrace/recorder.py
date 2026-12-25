@@ -1,8 +1,6 @@
 """Capture tool calls in the current execution context."""
 
 import inspect
-import math
-import re
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -11,15 +9,15 @@ from pathlib import Path
 from time import perf_counter_ns
 from typing import Any, NamedTuple, ParamSpec, TypeVar, cast, overload
 
-from pydantic import BaseModel, JsonValue
+from pydantic import JsonValue
 
 from .policy import Policy, project_policy
+from .privacy import _Patterns, _scrub_text, redact as redact
 from .replayer import _active_replay
 from .schema import Cassette, CassetteMetadata, ToolCallEvent, save_json
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
-_Patterns = tuple[re.Pattern[str], ...]
 _Metadata = Mapping[str, Any] | Callable[..., Mapping[str, Any]]
 
 
@@ -29,55 +27,6 @@ class _Recording(NamedTuple):
 
 
 _active: ContextVar[_Recording | None] = ContextVar("evaltrace", default=None)
-_MASK = "[REDACTED]"
-_FIELD = r"(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|authorization|password|secret)"
-_private_key = re.compile(rf"(?:^|[_-]){_FIELD}$", re.I)
-_secret = re.compile(r"\bsk-[\w-]+|\bBearer\s+[\w.~+/=-]+", re.I)
-_assignment = re.compile(
-    rf"""(\b{_FIELD}["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}}]+)""", re.I
-)
-
-
-def _scrub_text(text: str, patterns: _Patterns) -> str:
-    text = _assignment.sub(r"\g<1>" + _MASK, _secret.sub(_MASK, text))
-    for pattern in patterns:
-        text = pattern.sub(_MASK, text)
-    return text
-
-
-def _scrub(value: Any, patterns: _Patterns) -> JsonValue:
-    if isinstance(value, BaseModel):
-        value = value.model_dump(mode="json")
-    if isinstance(value, dict):
-        if not all(isinstance(key, str) for key in value):
-            return "[UNSERIALIZABLE]"
-        return {
-            _scrub_text(key, patterns): _MASK
-            if _private_key.search(key)
-            else _scrub(item, patterns)
-            for key, item in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_scrub(item, patterns) for item in value]
-    if isinstance(value, str):
-        return _scrub_text(value, patterns)
-    if value is None or isinstance(value, int):
-        return value
-    if isinstance(value, float) and math.isfinite(value):
-        return value
-    # Never consume a tool's iterator or call repr on opaque objects.
-    return "[UNSERIALIZABLE]"
-
-
-def redact(value: Any, *, patterns: _Patterns | None = None) -> JsonValue:
-    """Make a detached JSON snapshot, masking common credentials."""
-    if patterns is None:
-        patterns = project_policy().patterns
-    try:
-        return _scrub(value, patterns)
-    except Exception:
-        # Recursive objects and custom serializers must not break tool execution.
-        return "[UNSERIALIZABLE]"
 
 
 @contextmanager
