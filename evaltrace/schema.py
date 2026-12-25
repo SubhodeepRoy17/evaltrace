@@ -1,0 +1,49 @@
+"""Validated cassette format and JSON persistence."""
+
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class _TraceModel(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+
+
+class ToolCallEvent(_TraceModel):
+    id: str
+    tool_name: str
+    args: dict[str, JsonValue]
+    result: JsonValue = None
+    error: str | None = None
+    latency_ms: float = Field(default=0, ge=0)
+    timestamp: datetime = Field(default_factory=_utc_now)
+
+
+class CassetteMetadata(_TraceModel):
+    model: str = ""
+    prompt_hash: str = ""
+    timestamp: datetime = Field(default_factory=_utc_now)
+    total_tokens: int = Field(default=0, ge=0)
+    total_cost_usd: float = Field(default=0.0, ge=0)
+
+
+class Cassette(_TraceModel):
+    version: Literal["1.0"] = "1.0"
+    metadata: CassetteMetadata = Field(default_factory=CassetteMetadata)
+    events: list[ToolCallEvent] = Field(default_factory=list)
+
+
+def save_json(cassette: Cassette, path: str | Path) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(cassette.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+
+def load_json(path: str | Path) -> Cassette:
+    return Cassette.model_validate_json(Path(path).read_bytes())
