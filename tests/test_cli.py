@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -168,3 +169,157 @@ def test_doctor_custom_patterns(
     path.write_text("custom_redaction_patterns: ['[invalid']")
     result = runner.invoke(app, ["doctor", baseline])
     assert result.exit_code == 1 and "evaltrace.yaml" in result.output
+
+
+@pytest.fixture
+def suite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    monkeypatch.chdir(tmp_path)
+    for folder in ("old", "new"):
+        Path(folder).mkdir()
+        Path(folder, "notes.txt").write_text("ignore me")
+        save_json(load_json(baseline), Path(folder, "small.json"))
+        large = load_json(baseline)
+        large.metadata.total_cost_usd = 0.09
+        save_json(large, Path(folder, "large.json"))
+    save_json(load_json(candidate), "new/small.json")
+    return ["run", "old", "new"]
+
+
+def test_run_pass_and_weighted_cost(suite: list[str]) -> None:
+    terminal = runner.invoke(app, suite)
+    assert terminal.exit_code == 0, terminal.output
+    assert all(
+        label in terminal.output
+        for label in ("PASS", "Total", "Passed", "Failed", "Missing", "+1.00%")
+    )
+    result = runner.invoke(app, [*suite, "--format", "json"])
+    assert result.exit_code == 0
+    data = json.loads(result.output)
+    assert data["passed"] is True
+    assert data["summary"] == dict(
+        total=2,
+        passed=2,
+        failed=0,
+        missing=0,
+        baseline_cost_usd=pytest.approx(0.1),
+        candidate_cost_usd=pytest.approx(0.101),
+        cost_delta_pct=pytest.approx(1),
+    )
+    assert [row["filename"] for row in data["results"]] == ["large.json", "small.json"]
+    assert data["results"][1]["report"]["arg_diffs"][0]["path"] == "/city"
+
+
+def test_run_failing_policy_still_writes_json(suite: list[str]) -> None:
+    Path("tight.yaml").write_text("max_cost_increase_pct: 5\n")
+    result = runner.invoke(
+        app,
+        [
+            *suite,
+            "--policy",
+            "tight.yaml",
+            "--format",
+            "json",
+            "--output",
+            "suite.json",
+        ],
+    )
+    assert result.exit_code == 1 and not result.output
+    data = json.loads(Path("suite.json").read_text())
+    assert not data["passed"]
+    assert data["summary"]["failed"] == data["summary"]["passed"] == 1
+    assert "Cost" in data["results"][1]["report"]["failures"][0]
+
+
+def test_run_missing_both_directions_and_policy_failure(suite: list[str]) -> None:
+    save_json(load_json(baseline), "old/removed.json")
+    save_json(load_json(candidate), "new/extra.json")
+    Path("evaltrace.yaml").write_text("max_cost_increase_pct: 0\n")
+    result = runner.invoke(app, [*suite, "--format", "json"])
+    assert result.exit_code == 1
+    data = json.loads(result.output)
+    summary = data["summary"]
+    assert [summary[k] for k in ("total", "passed", "failed", "missing")] == [
+        4,
+        1,
+        1,
+        2,
+    ]
+    assert summary["cost_delta_pct"] == pytest.approx(1)
+    assert {
+        row["filename"]: row["missing_side"]
+        for row in data["results"]
+        if row["status"] == "missing"
+    } == {"removed.json": "candidate", "extra.json": "baseline"}
+
+
+@pytest.mark.parametrize("fmt", ["terminal", "markdown", "html"])
+def test_run_missing_only_and_formats(suite: list[str], fmt: str) -> None:
+    Path("new/small.json").rename("new/<other>.json")
+    result = runner.invoke(app, [*suite, "--format", fmt])
+    assert result.exit_code == 1
+    assert "Missing candidate" in result.output and "Missing baseline" in result.output
+    if fmt == "html":
+        assert result.output.startswith("<!DOCTYPE html>")
+        assert "&lt;other&gt;" in result.output and "<other>" not in result.output
+    if fmt == "markdown":
+        assert "| Total | Passed | Failed | Missing |" in result.output
+
+
+def test_run_empty_or_invalid_input(tmp_path: Path) -> None:
+    args = ["run", str(tmp_path), str(tmp_path), "--format", "json"]
+    assert runner.invoke(app, args).exit_code == 2
+    (tmp_path / "broken.json").write_text("{")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 2 and "broken.json" in result.output
+
+
+def test_diff_json_pass_and_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    args = ["diff", baseline, candidate, "--format", "json"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0
+    assert json.loads(result.output)["passed"] is True
+    Path("evaltrace.yaml").write_text("max_cost_increase_pct: 1\n")
+    result = runner.invoke(app, [*args, "--output", "diff.json"])
+    assert result.exit_code == 1 and not result.output
+    report = json.loads(Path("diff.json").read_text())
+    assert report["passed"] is False and report["failures"]
+
+
+def test_stats_single_directory_and_loop_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    cassette = load_json(baseline)
+    cassette.metadata.total_tokens = 100
+    save_json(cassette, "cases/first.json")
+    single = runner.invoke(app, ["stats", "cases/first.json"])
+    assert single.exit_code == 0 and "1x find_room" in single.output
+    assert "Average latency: 100.00 ms" in single.output
+    cassette.events *= 2
+    cassette.events.append(
+        cassette.events[0].model_copy(update={"tool_name": "book", "latency_ms": 20.0})
+    )
+    save_json(cassette, "cases/second.json")
+    result = runner.invoke(app, ["stats", "cases"])
+    assert result.exit_code == 0
+    assert "Average latency: 80.00 ms" in result.output
+    assert (
+        "Total tokens: 200" in result.output
+        and "Total cost: $0.020000" in result.output
+    )
+    assert result.output.index("3x find_room") < result.output.index("1x book")
+    assert "Loop hotspots\n  None" in result.output
+    Path("evaltrace.yaml").write_text("max_loops: 1\n")
+    assert (
+        "2x find_room  (second.json)" in runner.invoke(app, ["stats", "cases"]).output
+    )
+
+
+def test_stats_no_events(tmp_path: Path) -> None:
+    path = tmp_path / "empty.json"
+    path.write_text("{}")
+    result = runner.invoke(app, ["stats", str(path)])
+    assert result.exit_code == 0 and "Average latency: 0.00 ms" in result.output

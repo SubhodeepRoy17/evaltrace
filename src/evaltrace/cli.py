@@ -10,7 +10,17 @@ from pydantic import JsonValue, ValidationError
 
 from .banner import print_banner
 from .diff import Policy, diff_cassettes, load_policy
-from .formatters import format_github_markdown, format_html, format_terminal
+from .formatters import (
+    format_github_markdown,
+    format_html,
+    format_terminal,
+    format_json,
+    format_suite_terminal,
+    format_suite_markdown,
+    format_suite_html,
+    format_stats,
+)
+from .suite import collect_stats, compare_suite
 from .mcp_proxy import run_proxy
 from .policy import project_policy
 from .schema import load_json
@@ -22,6 +32,7 @@ class OutputFormat(str, Enum):
     terminal = "terminal"
     markdown = "markdown"
     html = "html"
+    json = "json"
 
 
 @app.callback(invoke_without_command=True)
@@ -55,6 +66,18 @@ def init() -> None:
     typer.echo(f"Created {path}")
 
 
+def _write_report(content: str, output: Path | None, passed: bool) -> None:
+    if output is None:
+        typer.echo(content)
+    else:
+        try:
+            output.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            typer.echo(f"Cannot write report: {exc}", err=True)
+            raise typer.Exit(2) from exc
+    raise typer.Exit(0 if passed else 1)
+
+
 @app.command()
 def diff(
     baseline: Path,
@@ -68,13 +91,11 @@ def diff(
     format: OutputFormat = typer.Option(OutputFormat.terminal, "--format"),
 ) -> None:
     """Compare cassettes and exit 1 for policy violations."""
-    if policy is None and Path("evaltrace.yaml").exists():
-        policy = Path("evaltrace.yaml")
     try:
         report = diff_cassettes(
             load_json(baseline),
             load_json(candidate),
-            load_policy(policy) if policy else None,
+            load_policy(policy) if policy else project_policy(),
         )
     except (OSError, ValueError, yaml.YAMLError) as exc:
         typer.echo(f"Cannot compare cassettes: {exc}", err=True)
@@ -83,17 +104,51 @@ def diff(
         OutputFormat.terminal: format_terminal,
         OutputFormat.markdown: format_github_markdown,
         OutputFormat.html: format_html,
+        OutputFormat.json: format_json,
     }[format]
-    content = render(report)
-    if output is None:
-        typer.echo(content)
-    else:
-        try:
-            output.write_text(content, encoding="utf-8")
-        except OSError as exc:
-            typer.echo(f"Cannot write report: {exc}", err=True)
-            raise typer.Exit(2) from exc
-    raise typer.Exit(0 if report.passed else 1)
+    _write_report(render(report), output, report.passed)
+
+
+@app.command()
+def run(
+    baseline_dir: Path,
+    candidate_dir: Path,
+    policy: Path | None = typer.Option(
+        None, help="Defaults to evaltrace.yaml if present."
+    ),
+    output: Path | None = typer.Option(
+        None, "--output", help="Write the report to a file instead of stdout."
+    ),
+    format: OutputFormat = typer.Option(OutputFormat.terminal, "--format"),
+) -> None:
+    """Compare JSON files by name. A missing pair or failed policy exits 1."""
+    try:
+        report = compare_suite(
+            baseline_dir,
+            candidate_dir,
+            load_policy(policy) if policy else project_policy(),
+        )
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        typer.echo(f"Cannot compare suite: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    render = {
+        OutputFormat.terminal: format_suite_terminal,
+        OutputFormat.markdown: format_suite_markdown,
+        OutputFormat.html: format_suite_html,
+        OutputFormat.json: format_json,
+    }[format]
+    _write_report(render(report), output, report.passed)
+
+
+@app.command()
+def stats(cassette_or_dir: Path) -> None:
+    """Summarize tool usage, latency, token cost, and loops across cassettes."""
+    try:
+        usage = collect_stats(cassette_or_dir, project_policy())
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        typer.echo(f"Cannot summarize cassettes: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(format_stats(usage))
 
 
 @app.command()

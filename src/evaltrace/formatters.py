@@ -6,6 +6,7 @@ from html import escape
 from itertools import zip_longest
 
 from .diff import ArgDiff, DiffReport, TimelineCall
+from .suite import SuiteReport, UsageStats
 
 
 def _percent(delta: float | None) -> str:
@@ -189,3 +190,94 @@ def format_html(report: DiffReport) -> str:
 <h2>Argument diffs · {len(report.arg_diffs)}</h2>
 {arguments or "<p>No argument changes.</p>"}
 </main></body></html>"""
+
+
+def format_json(report: DiffReport | SuiteReport) -> str:
+    return report.model_dump_json(indent=2)
+
+
+def _suite_tables(report: SuiteReport) -> list[list[list[str]]]:
+    s = report.summary
+    cost = "N/A" if s.total == s.missing else _percent(s.cost_delta_pct)
+    totals = [
+        ["Total", "Passed", "Failed", "Missing", "Cost delta"],
+        [str(s.total), str(s.passed), str(s.failed), str(s.missing), cost],
+    ]
+    cases = [["Cassette", "Status", "Details"]]
+    for row in report.results:
+        if row.report is None:
+            detail = f"Missing {row.missing_side}"
+        else:
+            detail = " / ".join(row.report.failures) or row.report.summary
+        cases.append([row.filename, row.status.upper(), detail])
+    return [totals, cases]
+
+
+def format_suite_terminal(report: SuiteReport) -> str:
+    lines = ["EvalTrace suite | " + ("PASS" if report.passed else "FAIL")]
+    for table in _suite_tables(report):
+        widths = [max(map(len, column)) for column in zip(*table)]
+        lines.append("")
+        for i, row in enumerate(table):
+            lines.append(
+                "  ".join(
+                    cell.ljust(width) for cell, width in zip(row, widths)
+                ).rstrip()
+            )
+            if i == 0:
+                lines.append("  ".join("-" * width for width in widths))
+    return "\n".join(lines)
+
+
+def format_suite_markdown(report: SuiteReport) -> str:
+    lines = ["## EvalTrace suite — " + ("PASS" if report.passed else "FAIL")]
+    for table in _suite_tables(report):
+        lines.append("")
+        for i, row in enumerate(table):
+            cells = [
+                escape(cell)
+                .replace("|", "&#124;")
+                .replace("\n", " ")
+                .replace("\r", " ")
+                for cell in row
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+            if i == 0:
+                lines.append("|" + " --- |" * len(row))
+    return "\n".join(lines)
+
+
+def format_suite_html(report: SuiteReport) -> str:
+    status = "PASS" if report.passed else "FAIL"
+    tables = []
+    for title, table in zip(("Summary", "Cassettes"), _suite_tables(report)):
+        rows = []
+        for i, row in enumerate(table):
+            tag = "td" if i else "th"
+            style = ' class="failure"' if row[1] in {"FAILED", "MISSING"} else ""
+            cells = "".join(f"<{tag}>{escape(cell)}</{tag}>" for cell in row)
+            rows.append(f"<tr{style}>{cells}</tr>")
+        tables.append(f"<h2>{title}</h2><table>{''.join(rows)}</table>")
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EvalTrace suite · {status}</title><style>{_STYLE}</style></head>
+<body><main><h1>EvalTrace suite · {status}</h1>{"".join(tables)}</main></body></html>"""
+
+
+def format_stats(stats: UsageStats) -> str:
+    lines = [
+        f"Cassettes: {stats.cassettes}",
+        f"Tool calls: {stats.calls}",
+        f"Average latency: {stats.average_latency_ms:.2f} ms",
+        f"Total tokens: {stats.total_tokens}",
+        f"Total cost: ${stats.total_cost_usd:.6f}",
+        "",
+        "Top tools",
+    ]
+    lines.extend([f"  {count}x {name}" for name, count in stats.tools] or ["  None"])
+    lines.extend(["", "Loop hotspots"])
+    lines.extend(
+        [f"  {count}x {tool}  ({file})" for file, tool, count in stats.hotspots]
+        or ["  None"]
+    )
+    return "\n".join(lines)

@@ -117,7 +117,16 @@ def _changes(
             yield from _changes(match, before[key], after[key], child)
 
 
-def _loops(events: list[ToolCallEvent], limit: int) -> list[Loop]:
+def normalized_events(cassette: Cassette, policy: Policy) -> list[ToolCallEvent]:
+    if not policy.ignore_fields:
+        return cassette.events
+    return [
+        event.model_copy(update={"args": filter_args(event.args, policy.ignore_fields)})
+        for event in cassette.events
+    ]
+
+
+def detect_loops(events: list[ToolCallEvent], limit: int) -> list[Loop]:
     counts = Counter((event.tool_name, _canonical(event.args)) for event in events)
     return [
         Loop(tool_name=name, args=json.loads(args), count=count)
@@ -126,7 +135,7 @@ def _loops(events: list[ToolCallEvent], limit: int) -> list[Loop]:
     ]
 
 
-def _delta(before: float, after: float) -> float | None:
+def percent_delta(before: float, after: float) -> float | None:
     """A positive value over a zero baseline has no finite percentage."""
     if before == 0:
         return 0.0 if after == 0 else None
@@ -140,17 +149,8 @@ def diff_cassettes(
     """Compare calls using zero-based positions. Load YAML separately with load_policy()."""
     policy = policy or Policy()
 
-    def normalized(cassette: Cassette) -> list[ToolCallEvent]:
-        if not policy.ignore_fields:
-            return cassette.events
-        return [
-            event.model_copy(
-                update={"args": filter_args(event.args, policy.ignore_fields)}
-            )
-            for event in cassette.events
-        ]
-
-    old, new = normalized(baseline), normalized(candidate)
+    old = normalized_events(baseline, policy)
+    new = normalized_events(candidate, policy)
     matches = _match(old, new)
     matched_old = sorted(matches.values())
     used = set(matched_old)
@@ -168,9 +168,13 @@ def diff_cassettes(
             reordered.append(match)
         changes.extend(_changes(match, old[i].args, new[j].args))
 
-    loops = _loops(new, policy.max_loops)
-    cost = _delta(baseline.metadata.total_cost_usd, candidate.metadata.total_cost_usd)
-    latency = _delta(fsum(e.latency_ms for e in old), fsum(e.latency_ms for e in new))
+    loops = detect_loops(new, policy.max_loops)
+    cost = percent_delta(
+        baseline.metadata.total_cost_usd, candidate.metadata.total_cost_usd
+    )
+    latency = percent_delta(
+        fsum(e.latency_ms for e in old), fsum(e.latency_ms for e in new)
+    )
     failures = []
     old_names = {e.tool_name for e in old}
     new_names = {e.tool_name for e in new}

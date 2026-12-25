@@ -173,7 +173,7 @@ Expand individual argument changes to inspect the JSON values. Failed reports hi
 
 ```python
 from evaltrace.diff import diff_cassettes, load_policy
-from evaltrace.formatters import format_github_markdown, format_html, format_terminal
+from evaltrace.formatters import format_github_markdown, format_html, format_json, format_terminal
 from evaltrace.schema import load_json, save_json
 
 baseline = load_json("examples/cassettes/baseline.json")
@@ -186,9 +186,35 @@ print(format_terminal(report))
 - `load_json(path)` and `save_json(cassette, path)` read and write version `"1.0"` cassettes. The top-level fields are `version`, `metadata`, and `events`.
 - Metadata accepts `model`, `prompt_hash`, `timestamp`, `total_tokens`, and `total_cost_usd`. Supply usage and cost yourself. Both default to zero.
 - Each event has `id`, `tool_name`, `args`, `result`, `error`, `latency_ms`, and `timestamp`. Replay restores supported built-in exceptions and uses `RuntimeError` for unknown types.
-- `diff_cassettes(baseline, candidate, policy=None)` returns a `DiffReport`. Pass `load_policy()` to read `evaltrace.yaml` explicitly in Python. All three formatters accept a report and return a string.
+- `diff_cassettes(baseline, candidate, policy=None)` returns a `DiffReport`. Pass `load_policy()` to read `evaltrace.yaml` explicitly in Python. All four formatters accept a report and return a string.
 
 </details>
+
+## Batch runs and usage stats
+
+Put one scenario per JSON file in each directory. Use the same filename for both
+recordings, such as `baseline/booking.json` and `candidate/booking.json`.
+
+```bash
+evaltrace run baseline/ candidate/ --policy evaltrace.yaml
+evaltrace run baseline/ candidate/ --format json --output suite.json
+evaltrace diff examples/cassettes/baseline.json examples/cassettes/candidate.json --format json
+evaltrace stats examples/cassettes/
+evaltrace stats examples/cassettes/regression.json
+```
+
+- **run** pairs top-level `.json` files by exact filename. The summary counts each
+  name once as passed, failed, or missing. A failure or a missing file on either
+  side exits **1**. Invalid inputs or two empty directories exit **2**.
+- **Cost delta** compares summed costs across matched pairs, including failed
+  comparisons. JSON uses `null` when no pairs exist or cost rises from zero.
+- **JSON** from `diff` contains the full comparison. A suite has a `passed`
+  boolean, a `summary` object, and a filename-sorted `results` array. Each entry
+  includes the comparison in `report` or identifies the `missing_side`.
+  Keep JSON reports outside the input directories.
+- **stats** ranks the ten most called tools, averages latency across calls,
+  and sums recorded tokens and cost. Loop counts reset for each cassette and
+  respect `max_loops` and `ignore_fields` in the current project policy.
 
 ## MCP Proxy
 
@@ -290,7 +316,7 @@ This comparison exits **1** because the sample cost rose 10%. Supply `total_cost
 
 `evaltrace diff` matches identical calls first, then pairs remaining calls by tool name in order. Argument changes, reordered calls, and latency changes alone do not fail the comparison. Tool result contents are not graded.
 
-Choose `--format terminal` (default), `--format markdown`, or `--format html`. Add `--output PATH` to save the report even when the policy fails.
+Both `diff` and `run` accept `--format terminal` (default), `--format markdown`, `--format html`, and `--format json`. Add `--output PATH` to save the report even when the policy fails.
 
 | `evaltrace diff` exit code | Meaning |
 | --- | --- |
@@ -353,7 +379,6 @@ These ideas are open for discussion.
 
 - Add cassette migration tools for future schema versions.
 - Add a preview of which argument paths a policy ignores.
-- Compare multiple scenarios in one CI report.
 
 ## Contributing
 
