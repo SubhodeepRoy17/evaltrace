@@ -1,4 +1,5 @@
 import json
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -537,3 +538,35 @@ def test_cli_conversion_errors_preserve_destination(tmp_path: Path) -> None:
         if args[0] == "import":
             assert "line 2" in result.output
         assert output.read_text() == "keep"
+
+
+def test_version() -> None:
+    result = runner.invoke(app, ["version"])
+    assert result.exit_code == 0, result.output
+    assert result.output == f"EVALTRACE {version('evaltrace')}\n"
+
+
+def test_version_terminal_badge(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr("evaltrace.cli.sys", SimpleNamespace(stdout=terminal))
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    result = runner.invoke(app, ["version"], color=True)
+    assert result.exit_code == 0 and "\x1b[" in result.output
+    assert version("evaltrace") in result.output
+    monkeypatch.setenv("NO_COLOR", "1")
+    plain = runner.invoke(app, ["version"], color=True)
+    assert plain.output == f"EVALTRACE {version('evaltrace')}\n"
+
+
+def test_bash_completion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr("shellingham.detect_shell", lambda: ("bash", "/bin/bash"))
+    shown = runner.invoke(app, ["--show-completion"], prog_name="evaltrace")
+    assert shown.exit_code == 0, shown.output
+    assert "_EVALTRACE_COMPLETE" in shown.output and "█" not in shown.output
+    installed = runner.invoke(app, ["--install-completion"], prog_name="evaltrace")
+    assert installed.exit_code == 0, installed.output
+    assert "█" not in installed.output
+    script = tmp_path / ".bash_completions" / "evaltrace.sh"
+    assert script.read_text().strip() == shown.output.strip()

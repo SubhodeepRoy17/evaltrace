@@ -2,6 +2,7 @@ import os
 import sys
 import time
 from enum import Enum
+from importlib.metadata import version as package_version
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -35,7 +36,7 @@ from .privacy import sanitize, scan
 from .schema import load_json
 from .suite import collect_stats, compare_suite
 
-app = typer.Typer(rich_markup_mode=None)
+app = typer.Typer(rich_markup_mode=None, add_completion=True)
 
 
 class OutputFormat(str, Enum):
@@ -407,3 +408,13 @@ def merge(
         f"Merged {len(merged.events)} calls · {merged.metadata.total_tokens} tokens · "
         f"${merged.metadata.total_cost_usd:.6f} · {latency:.2f} ms"
     )
+
+
+@app.command()
+def version() -> None:
+    """Show the installed EvalTrace version."""
+    color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+    badge = typer.style("EVAL", fg="bright_cyan", bold=True) + typer.style(
+        "TRACE", fg="bright_yellow", bold=True
+    )
+    typer.echo(f"{badge} {package_version('evaltrace')}", color=color)
