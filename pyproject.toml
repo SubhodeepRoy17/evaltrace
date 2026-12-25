@@ -21,3 +21,6 @@ evaltrace = "evaltrace.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/evaltrace"]
+
+[project.entry-points.pytest11]
+evaltrace = "evaltrace.pytest_plugin"

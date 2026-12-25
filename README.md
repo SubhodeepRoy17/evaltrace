@@ -57,6 +57,22 @@ evaltrace diff examples/cassettes/baseline.json examples/cassettes/candidate.jso
 
 The sample passes with one argument change, 10% higher cost, and 10% lower total tool latency. Use `--format markdown` for a PR-ready report. Exit codes are **0** for pass, **1** for policy failure, and **2** for invalid inputs.
 
+## pytest integration
+
+Install with `python -m pip install -e '.[dev]'` to register the plugin. Request the
+`evaltrace_cassette` fixture in tests that call `@trace` tools. It yields a
+`Path` under the pytest project root. For example, `test_booking` uses
+`tests/cassettes/test_booking.json`. Use unique test names across modules.
+
+```bash
+pytest --evaltrace-mode=record
+pytest --evaltrace-mode=replay
+```
+
+Recording replaces the test's cassette. Replay uses strict matching and fails
+if the file is missing. The default `--evaltrace-mode=off` runs tools normally.
+Tests without the fixture are unaffected.
+
 ## Zero-code MCP proxy
 
 In your MCP client's stdio configuration, prefix the existing server command with EvalTrace. For a server normally started with `python server.py`, use the first command to record a session. After the session ends, switch to the second command to replay it.
