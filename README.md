@@ -239,6 +239,21 @@ evaltrace doctor clean.json
 
 `redact` prints JSON by default. Choose **either** `--output` for a copy **or** `--in-place` to replace the source. `doctor` and `redact` read the current directory’s policy when present. Only `redact` accepts a policy override here. Review the result before sharing it, even when `doctor` passes.
 
+### Check staged cassettes with pre-commit
+
+Add these four lines to `.pre-commit-config.yaml`. If you already have a `repos:` list, append just the repository entry.
+
+```yaml
+repos:
+  - repo: https://github.com/SubhodeepRoy17/evaltrace
+    rev: main
+    hooks: [{id: evaltrace-doctor}]
+```
+
+Run `python -m pip install pre-commit` and `pre-commit install` once in your repository with Python 3.11+. The hook is newer than `v1.1.0`. Pre-commit warns about `rev: main` because it caches the first checkout. For reproducible installs, replace `main` with a commit SHA or release tag containing the hook before installing.
+
+The hook runs `evaltrace doctor --quiet` on staged JSON files under any `cassettes/` directory, including nested suites. Clean files produce no diagnostics. Schema errors, unreadable files, invalid policies, and suspected secrets block the commit. Potential personal information produces a warning. Run `pre-commit run evaltrace-doctor --all-files` to check tracked cassettes.
+
 ### Inspecting & Analyzing Traces
 
 ```bash

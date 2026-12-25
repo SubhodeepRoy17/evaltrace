@@ -1,0 +1,10 @@
+- id: evaltrace-doctor
+  name: Validate EvalTrace cassettes
+  description: Check staged cassettes for schema errors, secrets, and personal data.
+  entry: evaltrace doctor --quiet --
+  language: python
+  language_version: python3
+  types: [file]
+  files: '(?i)(^|/)cassettes/.*\.json$'
+  # Show nonblocking PII warnings even when the hook passes.
+  verbose: true

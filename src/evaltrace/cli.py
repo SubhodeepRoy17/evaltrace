@@ -270,21 +270,15 @@ def proxy(
 
 
 @app.command()
-def doctor(cassette_path: Path) -> None:
-    """Validate a cassette, summarize tool calls, and flag sensitive data."""
-    try:
-        cassette = load_json(cassette_path)
-    except ValidationError as exc:
-        # Pydantic's default messages can include raw input and user-supplied keys.
-        for error in exc.errors(
-            include_input=False, include_context=False, include_url=False
-        ):
-            typer.echo(f"Schema error: {error['type']}", err=True)
-        raise typer.Exit(1) from exc
-    except OSError as exc:
-        typer.echo(f"Cannot read cassette: {exc.strerror}", err=True)
-        raise typer.Exit(1) from exc
-
+def doctor(
+    cassette_paths: list[Path] = typer.Argument(
+        ..., help="One or more cassette files."
+    ),
+    quiet: bool = typer.Option(
+        False, "--quiet", help="Only print warnings and errors."
+    ),
+) -> None:
+    """Validate cassettes, summarize tool calls, and flag sensitive data."""
     try:
         patterns = project_policy().patterns
     except (OSError, ValueError, yaml.YAMLError) as exc:
@@ -294,25 +288,44 @@ def doctor(cassette_path: Path) -> None:
         )
         raise typer.Exit(1) from exc
 
-    events = cassette.events
-    typer.echo(f"Events: {len(events)}")
-    typer.echo(f"Unique tools: {len({event.tool_name for event in events})}")
-    typer.echo(f"Total cost: ${cassette.metadata.total_cost_usd:.6f}")
-    typer.echo(f"Total latency: {cassette.total_latency_ms:.2f} ms")
+    failed = False
+    for path in cassette_paths:
+        prefix = f"{path}: " if quiet or len(cassette_paths) > 1 else ""
+        try:
+            cassette = load_json(path)
+        except ValidationError as exc:
+            # Pydantic's default messages can include raw input and user-supplied keys.
+            for error in exc.errors(
+                include_input=False, include_context=False, include_url=False
+            ):
+                typer.echo(f"{prefix}Schema error: {error['type']}", err=True)
+            failed = True
+            continue
+        except OSError as exc:
+            typer.echo(f"{prefix}Cannot read cassette: {exc.strerror}", err=True)
+            failed = True
+            continue
 
-    secrets = 0
-    warnings = 0
-    for kind, path in scan(cassette.model_dump(mode="json"), patterns):
-        if kind == "secret":
-            secrets += 1
-            typer.echo(f"Potential unredacted secret at {path}")
-        else:
-            warnings += 1
-            typer.echo(f"Warning: potential PII ({kind}) at {path}")
-    if secrets:
+        if not quiet:
+            events = cassette.events
+            typer.echo(f"{prefix}Events: {len(events)}")
+            typer.echo(f"Unique tools: {len({event.tool_name for event in events})}")
+            typer.echo(f"Total cost: ${cassette.metadata.total_cost_usd:.6f}")
+            typer.echo(f"Total latency: {cassette.total_latency_ms:.2f} ms")
+
+        clean = True
+        for kind, location in scan(cassette.model_dump(mode="json"), patterns):
+            clean = False
+            if kind == "secret":
+                failed = True
+                typer.echo(f"{prefix}Potential unredacted secret at {location}")
+            else:
+                typer.echo(f"{prefix}Warning: potential PII ({kind}) at {location}")
+        if clean and not quiet:
+            typer.echo("No potential secrets or PII detected.")
+
+    if failed:
         raise typer.Exit(1)
-    if not warnings:
-        typer.echo("No potential secrets or PII detected.")
 
 
 def _stamp(path: Path) -> tuple[int, int, int] | None:
