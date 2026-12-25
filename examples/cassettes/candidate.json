@@ -1,0 +1,22 @@
+{
+  "version": "1.0",
+  "metadata": {
+    "model": "mock",
+    "timestamp": "2025-01-01T00:00:00Z",
+    "total_cost_usd": 0.011
+  },
+  "events": [
+    {
+      "id": "1",
+      "tool_name": "find_room",
+      "args": {
+        "city": "Porto"
+      },
+      "result": {
+        "room": "B12"
+      },
+      "timestamp": "2025-01-01T00:00:00Z",
+      "latency_ms": 90
+    }
+  ]
+}

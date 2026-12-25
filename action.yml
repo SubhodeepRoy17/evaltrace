@@ -1,0 +1,73 @@
+name: Evaltrace
+description: Compare tool-call cassettes and optionally update a pull request comment.
+inputs:
+  baseline:
+    description: Baseline cassette path
+    required: true
+  candidate:
+    description: Candidate cassette path
+    required: true
+  policy:
+    description: Policy path (defaults to evaltrace.yaml if present)
+    required: false
+    default: ''
+  github_token:
+    description: Optional token with permission to write PR comments (or set GITHUB_TOKEN)
+    required: false
+    default: ''
+outputs:
+  report:
+    description: Path to the Markdown report
+    value: ${{ steps.compare.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Install Evaltrace
+      shell: bash
+      run: python -m pip install "$GITHUB_ACTION_PATH"
+    - name: Compare cassettes
+      id: compare
+      shell: bash
+      env:
+        BASELINE: ${{ inputs.baseline }}
+        CANDIDATE: ${{ inputs.candidate }}
+        POLICY: ${{ inputs.policy }}
+      run: |
+        report="$RUNNER_TEMP/evaltrace-report.md"
+        options=(--format markdown)
+        if [[ -n "$POLICY" ]]; then options+=(--policy "$POLICY"); fi
+        status=0
+        evaltrace diff "${options[@]}" -- "$BASELINE" "$CANDIDATE" > "$report" || status=$?
+        if (( status > 1 )); then exit "$status"; fi
+        echo "report=$report" >> "$GITHUB_OUTPUT"
+        echo "status=$status" >> "$GITHUB_OUTPUT"
+        cat "$report" >> "$GITHUB_STEP_SUMMARY"
+    - name: Update Evaltrace pull request comment
+      if: ${{ github.event.pull_request.number != null }}
+      shell: bash
+      env:
+        INPUT_TOKEN: ${{ inputs.github_token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPORT: ${{ steps.compare.outputs.report }}
+      run: |
+        export GH_TOKEN="${INPUT_TOKEN:-${GITHUB_TOKEN:-}}"
+        if [[ -z "$GH_TOKEN" ]]; then exit 0; fi
+        marker='<!-- evaltrace-report -->'
+        body="$marker
+        $(cat "$REPORT")"
+        endpoint="repos/$GITHUB_REPOSITORY/issues"
+        comments="$endpoint/$PR_NUMBER/comments"
+        ids=$(gh api --paginate "$comments" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- evaltrace-report -->"))) | .id')
+        if [[ -n "$ids" ]]; then
+          gh api --method PATCH "$endpoint/comments/${ids%%$'\n'*}" -f body="$body" --silent
+        else
+          gh api --method POST "$comments" -f body="$body" --silent
+        fi
+    - name: Enforce policy
+      shell: bash
+      env:
+        STATUS: ${{ steps.compare.outputs.status }}
+      run: exit "$STATUS"
