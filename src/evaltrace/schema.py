@@ -3,9 +3,16 @@
 from datetime import UTC, datetime
 from math import fsum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 
 def _utc_now() -> datetime:
@@ -24,6 +31,15 @@ class ToolCallEvent(_TraceModel):
     error: str | None = None
     latency_ms: float = Field(default=0, ge=0)
     timestamp: datetime = Field(default_factory=_utc_now)
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Keep ordinary events readable by older, strict cassette readers.
+        data = handler(self)
+        if not self.metadata:
+            data.pop("metadata", None)
+        return data
 
 
 class CassetteMetadata(_TraceModel):

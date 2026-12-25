@@ -101,6 +101,6 @@ def sanitize(cassette: Cassette, patterns: tuple[re.Pattern[str], ...]) -> Casse
     for field in ("model", "prompt_hash"):
         data["metadata"][field] = text(data["metadata"][field])
     for event in data["events"]:
-        for field in ("id", "tool_name", "args", "result", "error"):
+        for field in event.keys() - {"timestamp", "latency_ms"}:
             event[field] = clean(event[field])
     return Cassette.model_validate(data)

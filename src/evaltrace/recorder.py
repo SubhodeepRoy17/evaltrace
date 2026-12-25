@@ -3,13 +3,13 @@
 import inspect
 import math
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 from time import perf_counter_ns
-from typing import Any, NamedTuple, ParamSpec, TypeVar, cast
+from typing import Any, NamedTuple, ParamSpec, TypeVar, cast, overload
 
 from pydantic import BaseModel, JsonValue
 
@@ -20,6 +20,7 @@ from .schema import Cassette, CassetteMetadata, ToolCallEvent, save_json
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _Patterns = tuple[re.Pattern[str], ...]
+_Metadata = Mapping[str, Any] | Callable[..., Mapping[str, Any]]
 
 
 class _Recording(NamedTuple):
@@ -123,21 +124,62 @@ def _snapshot_args(
     except (TypeError, ValueError):
         # Let the original function handle invalid calls.
         arguments = {"args": args, "kwargs": kwargs}
+    else:
+        # Exclude only an actual method receiver, never a plain tool input named self.
+        if args and arguments and not inspect.ismethod(func):
+            owner = args[0] if isinstance(args[0], type) else type(args[0])
+            descriptor = inspect.getattr_static(
+                owner, getattr(func, "__name__", ""), None
+            )
+            if isinstance(descriptor, classmethod):
+                descriptor = descriptor.__func__
+            if (
+                inspect.isfunction(descriptor)
+                and getattr(descriptor, "__wrapped__", None) is func
+                and next(iter(arguments.values())) is args[0]
+            ):
+                arguments.pop(next(iter(arguments)))
     snapshot = redact(arguments, patterns=patterns)
     return snapshot if isinstance(snapshot, dict) else {"args": snapshot}
+
+
+def _snapshot_metadata(
+    metadata: _Metadata | None,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    patterns: _Patterns,
+) -> dict[str, JsonValue]:
+    if metadata is None:
+        return {}
+    try:
+        if callable(metadata):
+            try:
+                inspect.signature(metadata).bind(*args, **kwargs)
+            except TypeError:
+                metadata = metadata()
+            else:
+                metadata = metadata(*args, **kwargs)
+        snapshot = redact(dict(metadata), patterns=patterns)
+        return snapshot if isinstance(snapshot, dict) else {}
+    except Exception:
+        # Optional instrumentation must not alter a tool's return or exception.
+        return {}
 
 
 @contextmanager
 def _capture(
     cassette: Cassette,
     patterns: _Patterns,
+    name: str,
+    metadata: _Metadata | None,
     func: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Iterator[ToolCallEvent]:
     event = ToolCallEvent(
         id=str(len(cassette.events) + 1),
-        tool_name=func.__name__,
+        tool_name=name,
+        metadata=_snapshot_metadata(metadata, args, kwargs, patterns),
         args=_snapshot_args(func, args, kwargs, patterns),
     )
     # Reserve the position before execution so concurrent calls keep invocation order.
@@ -155,9 +197,44 @@ def _capture(
         event.latency_ms = (perf_counter_ns() - start) / 1_000_000
 
 
-def trace(func: Callable[_P, _R]) -> Callable[_P, _R]:
-    """Replay, record, or directly execute a sync or async tool."""
-    if inspect.iscoroutinefunction(func):
+@overload
+def trace(
+    func: Callable[_P, _R],
+    *,
+    name: str | None = None,
+    metadata: _Metadata | None = None,
+) -> Callable[_P, _R]: ...
+
+
+@overload
+def trace(
+    func: None = None, *, name: str | None = None, metadata: _Metadata | None = None
+) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]: ...
+
+
+def trace(
+    func: Callable[_P, _R] | None = None,
+    *,
+    name: str | None = None,
+    metadata: _Metadata | None = None,
+) -> Callable[_P, _R] | Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    """Trace a tool, optionally naming it and attaching recording-only metadata.
+
+    Metadata may be a mapping, a zero-argument provider, or a provider taking
+    the tool's arguments. Provider failures leave the event without metadata.
+    """
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        raise ValueError("A trace name must be a nonempty string")
+    if func is None:
+        return lambda tool: trace(tool, name=name, metadata=metadata)
+    if isinstance(func, (classmethod, staticmethod)):
+        return type(func)(trace(func.__func__, name=name, metadata=metadata))
+    if not callable(func):
+        raise TypeError("Expected a callable tool")
+    tool_name = name or getattr(func, "__name__", type(func).__name__)
+    if inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(
+        getattr(func, "__call__", None)
+    ):
 
         @wraps(func)
         async def async_wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
@@ -166,18 +243,19 @@ def trace(func: Callable[_P, _R]) -> Callable[_P, _R]:
                 return cast(
                     _R,
                     player.call(
-                        func.__name__,
+                        tool_name,
                         _snapshot_args(func, args, kwargs, player.patterns),
                     ),
                 )
             session = _active.get()
             if session is None:
                 return await func(*args, **kwargs)
-            with _capture(*session, func, args, kwargs) as event:
+            with _capture(*session, tool_name, metadata, func, args, kwargs) as event:
                 result = await func(*args, **kwargs)
             event.result = redact(result, patterns=session.patterns)
             return result
 
+        async_wrapper.__evaltrace_metadata__ = metadata
         return cast(Callable[_P, _R], async_wrapper)
 
     @wraps(func)
@@ -187,15 +265,33 @@ def trace(func: Callable[_P, _R]) -> Callable[_P, _R]:
             return cast(
                 _R,
                 player.call(
-                    func.__name__, _snapshot_args(func, args, kwargs, player.patterns)
+                    tool_name, _snapshot_args(func, args, kwargs, player.patterns)
                 ),
             )
         session = _active.get()
         if session is None:
             return func(*args, **kwargs)
-        with _capture(*session, func, args, kwargs) as event:
+        with _capture(*session, tool_name, metadata, func, args, kwargs) as event:
             result = func(*args, **kwargs)
         event.result = redact(result, patterns=session.patterns)
         return result
 
+    wrapper.__evaltrace_metadata__ = metadata
     return wrapper
+
+
+def wrap_tools(tools: dict[str, Callable[..., Any]]) -> dict[str, Callable[..., Any]]:
+    """Return a new registry using each registry key as the recorded tool name."""
+    result = {}
+    for name, tool in tools.items():
+        # Reuse the original callable so a decorated registry entry emits one event.
+        if hasattr(tool, "__evaltrace_metadata__"):
+            wrapper = trace(
+                tool.__wrapped__, name=name, metadata=tool.__evaltrace_metadata__
+            )
+            if inspect.ismethod(tool):
+                wrapper = wrapper.__get__(tool.__self__)
+            result[name] = wrapper
+        else:
+            result[name] = trace(tool, name=name)
+    return result

@@ -93,6 +93,41 @@ Looking up rooms in Lisbon
 
 Only one lookup runs. Use `@trace` on sync or async functions with JSON-compatible inputs and outputs. Wrap each external call you want to skip, including model requests.
 
+### Switch SDK modes without editing your agent
+
+With the updated source installation, wrap an existing registry once and call tools through the returned dictionary. Save this as `agent.py` in your own project.
+
+```python
+from evaltrace import EvalTraceSession, trace, wrap_tools
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+@trace(name="text.normalize", metadata=lambda text: {"length": len(text)})
+def normalize(text: str) -> str:
+    return text.strip().lower()
+
+
+tools = wrap_tools({"math.double": double})
+
+with EvalTraceSession():
+    print(tools["math.double"](3), normalize(" READY "))
+```
+
+```bash
+export EVALTRACE_CASSETTE=cassettes/session.json
+EVALTRACE_MODE=record python agent.py
+EVALTRACE_MODE=replay python agent.py
+EVALTRACE_MODE=off python agent.py
+```
+
+- `off` is the default. Both `record` and `replay` require a cassette path. Replay uses strict matching.
+- Registry keys become tool names. The original registry stays unchanged. Use the same context around awaited tools inside an async function.
+- `@trace` accepts a metadata mapping or a synchronous callback taking zero arguments or the tool’s arguments. EvalTrace snapshots and redacts metadata during recording only. A failing provider leaves metadata empty. Metadata does not affect replay matching.
+- Readers predating event metadata, including the PyPI 1.0.0 release, reject events with nonempty metadata. Empty metadata is omitted from saved traces.
+
 ## Terminal Command Reference
 
 Run these Bash examples from the repository root after [installation](#install-from-source). Use `evaltrace --no-banner --help` for compact help and `evaltrace diff --help` for command-specific options.
@@ -410,7 +445,7 @@ print(format_terminal(report))
 - `record(path, metadata=None, *, policy=None)` yields a `Cassette` and saves it on exit. `replay(path, mode="strict", *, volatile_keys=..., policy=None)` loads it for playback.
 - `load_json(path)` and `save_json(cassette, path)` read and write version `"1.0"` cassettes. The top-level fields are `version`, `metadata`, and `events`.
 - Metadata accepts `model`, `prompt_hash`, `timestamp`, `total_tokens`, and `total_cost_usd`. Supply usage and cost yourself. Both default to zero.
-- Each event has `id`, `tool_name`, `args`, `result`, `error`, `latency_ms`, and `timestamp`. Replay restores supported built-in exceptions and uses `RuntimeError` for unknown types.
+- Each event has `id`, `tool_name`, `args`, `result`, `error`, `latency_ms`, `timestamp`, and optional `metadata`. Replay restores supported built-in exceptions and uses `RuntimeError` for unknown types.
 - `diff_cassettes(baseline, candidate, policy=None)` returns a `DiffReport`. Pass `load_policy()` to read `evaltrace.yaml` explicitly in Python. All four formatters accept a report and return a string.
 
 </details>
