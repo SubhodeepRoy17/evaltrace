@@ -226,17 +226,22 @@ def stats(cassette_or_dir: Path) -> None:
 
 @app.command()
 def proxy(
-    command: list[str] = typer.Argument(
-        ..., help="Server command and arguments after --"
+    command: list[str] | None = typer.Argument(
+        None, help="Server command and arguments after --"
+    ),
+    url: str | None = typer.Option(
+        None, "--url", help="Remote HTTP or HTTPS MCP endpoint."
     ),
     record: Path | None = typer.Option(None, "--record"),
     replay: Path | None = typer.Option(None, "--replay"),
 ) -> None:
-    """Forward MCP stdio, optionally recording or replaying tool calls."""
+    """Bridge MCP stdio to a local server or remote HTTP/SSE endpoint."""
     if record is not None and replay is not None:
         raise typer.BadParameter("Choose only one of --record and --replay.")
     try:
-        status = run_proxy(command, record_path=record, replay_path=replay)
+        status = run_proxy(
+            command or [], url=url, record_path=record, replay_path=replay
+        )
     except (OSError, ValueError, yaml.YAMLError) as exc:
         typer.echo(f"Cannot run proxy: {exc}", err=True)
         raise typer.Exit(2) from exc

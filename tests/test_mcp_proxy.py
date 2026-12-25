@@ -1,9 +1,16 @@
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from pathlib import Path
 from typing import Any
 
+import pytest
+from typer.testing import CliRunner
+
+from evaltrace.cli import app
 from evaltrace.schema import load_json
 
 _SERVER = Path(__file__).with_name("mock_mcp_server.py")
@@ -114,3 +121,178 @@ def test_proxy_custom_redaction(tmp_path: Path, monkeypatch) -> None:
     replies = proxy(log, data, "--replay-path", path)
     assert log.read_bytes() == _SETUP
     assert any(m.get("id") == 1 and m.get("result") == echo.result for m in replies)
+
+
+@pytest.fixture
+def remote() -> Iterator[tuple[str, list[tuple[str, str, dict, dict]]]]:
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def reply(
+            self, status: int, body: bytes = b"", content_type: str = "application/json"
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            requests.append(("GET", self.path, {}, {}))
+            self.reply(
+                200,
+                b"event: endpoint\ndata: /messages?session=1\n\n"
+                b'data: {"jsonrpc":"2.0","id":0,"result":{}}\n\n'
+                b'data: {"jsonrpc":"2.0","id":7,"result":{"value":42}}\n\n',
+                "text/event-stream",
+            )
+
+        def do_POST(self) -> None:
+            row = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(("POST", self.path, row, dict(self.headers)))
+            if self.path == "/sse":
+                self.reply(405)
+                return
+            if self.path == "/messages?session=1" or "id" not in row:
+                self.reply(202)
+                return
+            response = {"jsonrpc": "2.0", "id": row["id"]}
+            if row["method"] == "initialize":
+                self.send_response(200)
+                self.send_header("Mcp-Session-Id", "session-1")
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                response["result"] = {"protocolVersion": "2025-03-26"}
+                self.wfile.write(json.dumps(response, indent=2).encode())
+                return
+            if row["method"] == "tools/list":
+                response["result"] = {"tools": []}
+            elif row["params"]["name"] == "reject":
+                response["error"] = {"code": -32602, "message": "invalid", "data": [1]}
+            elif row["params"]["name"] == "broken":
+                self.reply(502, b"private upstream error", "text/plain")
+                return
+            else:
+                response["result"] = {"values": [1, True, None], "token": "private"}
+            payload = json.dumps(response, indent=2).encode()
+            if self.path == "/stream":
+                body = b': keep-alive\r\n\r\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\nevent: message\r\n'
+                body += b"".join(
+                    b"data: " + part + b"\r\n" for part in payload.splitlines()
+                )
+                self.reply(200, body + b"\r\n", "text/event-stream; charset=utf-8")
+            else:
+                self.reply(200, payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def http_proxy(url: str, data: bytes, *args: str) -> list[dict]:
+    result = CliRunner().invoke(app, ["proxy", "--url", url, *args], input=data)
+    assert result.exit_code == 0, (result.output, result.exception)
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+
+@pytest.mark.parametrize("endpoint", ["/rpc?q=1", "/stream"])
+def test_http_record_and_offline_replay(remote, tmp_path: Path, endpoint: str) -> None:
+    base, requests = remote
+    url = base + endpoint
+    path = tmp_path / "session.json"
+    live = http_proxy(
+        url,
+        _SETUP + call(1, "apply", inputs=[1], api_key="secret") + call("1", "reject"),
+        "--record",
+        str(path),
+    )
+    assert len(requests) == 5
+    assert all(r[1] == endpoint for r in requests)
+    assert requests[1][3]["Mcp-Session-Id"] == "session-1"
+    assert requests[1][3]["MCP-Protocol-Version"] == "2025-03-26"
+    assert "text/event-stream" in requests[0][3]["Accept"]
+    assert requests[3][2]["params"]["arguments"]["api_key"] == "secret"
+    if endpoint == "/stream":
+        assert live[1]["method"] == "notifications/progress"
+    replies = [m for m in live if "id" in m]
+    assert [m["id"] for m in replies] == [0, "list", 1, "1"]
+    assert replies[2]["result"]["token"] == "private"
+    ok, failed = load_json(path).events
+    assert ok.tool_name == "apply" and ok.latency_ms >= 0
+    assert ok.args == {"inputs": [1], "api_key": "[REDACTED]"}
+    assert ok.result == {"values": [1, True, None], "token": "[REDACTED]"}
+    assert json.loads(failed.error) == replies[-1]["error"]
+    requests.clear()
+    playback = http_proxy(
+        url,
+        call(8, "apply", inputs=[2])
+        + call("retry", "apply", inputs=[1], api_key="changed")
+        + call(0, "reject")
+        + call(4, "extra"),
+        "--replay",
+        str(path),
+    )
+    assert requests == []
+    assert "mismatch" in playback[0]["error"]["message"]
+    assert playback[1] == {"jsonrpc": "2.0", "id": "retry", "result": ok.result}
+    assert playback[2]["error"] == replies[-1]["error"]
+    assert playback[3]["error"]["code"] == -32000
+
+
+def test_legacy_sse_endpoint(remote, tmp_path: Path) -> None:
+    base, requests = remote
+    path = tmp_path / "legacy.json"
+    messages = http_proxy(
+        base + "/sse",
+        _SETUP.splitlines(keepends=True)[0] + call(7, "read"),
+        "--record",
+        str(path),
+    )
+    assert [r[:2] for r in requests] == [
+        ("POST", "/sse"),
+        ("GET", "/sse"),
+        ("POST", "/messages?session=1"),
+        ("POST", "/messages?session=1"),
+    ]
+    assert messages[-1]["result"] == load_json(path).events[0].result == {"value": 42}
+
+
+def test_http_bad_response_and_transport_selection(remote) -> None:
+    base, _ = remote
+    messages = http_proxy(base, call(4, "broken") + call(5, "valid"))
+    assert messages[0]["id"] == 4 and messages[0]["error"]["code"] == -32000
+    assert "private" not in messages[0]["error"]["message"]
+    assert messages[1]["result"]["values"] == [1, True, None]
+    for args in ([], ["--url", base, "--", "server"], ["--url", "file:///invalid"]):
+        assert CliRunner().invoke(app, ["proxy", *args]).exit_code == 2
+
+
+def test_http_replays_stdio_trace_and_forwards_discovery(
+    remote, tmp_path: Path
+) -> None:
+    url, requests = remote
+    path = tmp_path / "cross-transport.json"
+    proxy(
+        tmp_path / "stdio.log",
+        _SETUP + call(1, "echo") + call(2, "fail"),
+        "--record-path",
+        path,
+    )
+    messages = http_proxy(
+        url, _SETUP + call(3, "echo") + call(4, "fail"), "--replay", str(path)
+    )
+    assert [item[2]["method"] for item in requests] == [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+    ]
+    assert messages[-2]["result"] == load_json(path).events[0].result
+    assert messages[-1]["error"]["code"] == -32602

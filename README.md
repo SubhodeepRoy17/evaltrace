@@ -178,7 +178,7 @@ Prefix each subcommand with `evaltrace`. Invalid CLI arguments generally exit wi
 | `diff` | Compare a baseline and candidate | `0` pass · `1` policy failure · `2` error |
 | `diff --watch` | Refresh a terminal report on save | `0` on Ctrl+C · `2` startup error |
 | `run` | Compare directories by filename | `0` pass · `1` failure or missing pair · `2` error |
-| `proxy` | Forward, record, or replay MCP calls | Server exit status · `2` proxy setup error |
+| `proxy` | Forward, record, or replay MCP calls | Server exit status or `0` on HTTP client EOF · `2` setup error |
 | `import` · `export` | Convert JSONL or generate Mermaid | `0` success · `2` error |
 | `pytest --evaltrace-mode=…` | Apply a cassette to a test | pytest exit status |
 
@@ -296,6 +296,18 @@ evaltrace proxy -- python server.py
 ```
 
 Keep the `--` separator. All three modes launch the server. Replay answers `tools/call` locally in order and returns a JSON-RPC error on mismatch. Initialization, discovery, and notifications still reach the server. The last command forwards everything.
+
+**Remote HTTP and SSE servers.** With the updated source installation, keep the client on stdio and supply the server endpoint with `--url` in place of the subprocess command. Set `MCP_URL` to your HTTP or HTTPS endpoint.
+
+```bash
+evaltrace proxy --url "$MCP_URL" --record cassettes/remote.json
+evaltrace proxy --url "$MCP_URL" --replay cassettes/remote.json
+evaltrace proxy --url "$MCP_URL"
+```
+
+The proxy accepts JSON or SSE responses to HTTP POST requests and supports legacy SSE endpoint discovery during initialization. It processes one client request at a time, forwarding progress notifications while awaiting a reply. Servers that require concurrent client requests or background event delivery are outside this mode’s scope.
+
+Both transports use the same cassette format. During replay, `tools/call` requests and mismatches are answered locally. Other messages, including `initialize` and `tools/list`, still contact the remote server.
 
 <details>
 <summary>Try record and replay with the included mock server</summary>

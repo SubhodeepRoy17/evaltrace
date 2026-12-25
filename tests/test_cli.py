@@ -59,7 +59,8 @@ def test_markdown_failure_includes_details(
 
 
 def test_proxy_forwards_server_flags(monkeypatch) -> None:
-    def fake_proxy(command, *, record_path, replay_path):
+    def fake_proxy(command, *, url, record_path, replay_path):
+        assert url is None
         assert command == ["server", "--record", "--help"]
         assert record_path is None and replay_path == Path("calls.json")
         return 7

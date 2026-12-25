@@ -7,12 +7,15 @@ import subprocess
 import sys
 from collections import deque
 from collections.abc import Sequence
+from contextlib import ExitStack
+from http.client import HTTPException
 from pathlib import Path
 from queue import Queue
 from threading import Thread
 from time import perf_counter_ns
 from typing import Any, BinaryIO
 
+from .mcp_http import HTTPTransport
 from .policy import project_policy
 from .recorder import redact
 from .schema import Cassette, ToolCallEvent, load_json, save_json
@@ -44,11 +47,22 @@ class _Session:
             if record_path is not None or replay_path is not None
             else ()
         )
+        self.record_path = record_path
         self.recording = Cassette() if record_path is not None else None
         self.pending: dict[str | int, tuple[ToolCallEvent, int]] = {}
         self.remaining = (
             deque(load_json(replay_path).events) if replay_path is not None else None
         )
+
+    def save(self) -> None:
+        if self.recording is None or self.record_path is None:
+            return
+        # Incomplete requests have no recorded outcome to replay.
+        unfinished = {event.id for event, _ in self.pending.values()}
+        self.recording.events = [
+            event for event in self.recording.events if event.id not in unfinished
+        ]
+        save_json(self.recording, self.record_path)
 
     def request(self, line: bytes) -> bytes | None:
         """Return a local reply, or None to forward the original bytes."""
@@ -158,19 +172,70 @@ def _pump(process: subprocess.Popen[bytes], session: _Session) -> None:
             _write(process.stdin, line)
 
 
+def _http_pump(transport: HTTPTransport, session: _Session) -> None:
+    for line in sys.stdin.buffer:
+        if not line.strip():
+            continue
+        request = _message(line)
+        if not request or ("id" in request and type(request["id"]) not in (str, int)):
+            _write(
+                sys.stdout.buffer,
+                b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON-RPC message"}}\n',
+            )
+            continue
+        if (
+            session.remaining is not None
+            and request.get("method") == "tools/call"
+            and "id" not in request
+        ):
+            continue
+        if (reply := session.request(line)) is not None:
+            _write(sys.stdout.buffer, reply)
+            continue
+        try:
+            for message in transport.exchange(request, line):
+                response = json.dumps(message, allow_nan=False).encode() + b"\n"
+                session.response(response)
+                _write(sys.stdout.buffer, response)
+        except (OSError, HTTPException, ValueError):
+            # Keep server bodies, credentials and query strings out of diagnostics.
+            if "id" in request and "method" in request:
+                error = {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    **_error("MCP HTTP request failed"),
+                }
+                response = json.dumps(error).encode() + b"\n"
+                session.response(response)
+                _write(sys.stdout.buffer, response)
+            else:
+                print("MCP HTTP notification or response failed", file=sys.stderr)
+
+
 def run_proxy(
-    command: Sequence[str],
+    command: Sequence[str] = (),
     *,
+    url: str | None = None,
     record_path: str | Path | None = None,
     replay_path: str | Path | None = None,
 ) -> int:
-    """Proxy stdio until server EOF and return the server's exit status."""
+    """Bridge client stdio to a local process or an HTTP MCP endpoint."""
     if record_path is not None and replay_path is not None:
         raise ValueError("record_path and replay_path are mutually exclusive")
+    if bool(command) == (url is not None):
+        raise ValueError("Provide either --url or a server command after --")
     session = _Session(record_path, replay_path)
-    with subprocess.Popen(
-        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE
-    ) as process:
+    with ExitStack() as stack:
+        if url is not None:
+            transport = HTTPTransport(url, stack)
+            stack.callback(session.save)
+            _http_pump(transport, session)
+            return 0
+
+        process = stack.enter_context(
+            subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        )
+        stack.callback(session.save)
         assert process.stdin is not None
         try:
             _pump(process, session)
@@ -181,18 +246,12 @@ def run_proxy(
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
-            if session.recording is not None and record_path is not None:
-                # Incomplete requests have no recorded outcome to replay.
-                unfinished = {event.id for event, _ in session.pending.values()}
-                session.recording.events = [
-                    e for e in session.recording.events if e.id not in unfinished
-                ]
-                save_json(session.recording, record_path)
     return process.returncode
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--record-path", type=Path)
     mode.add_argument("--replay-path", type=Path)
@@ -203,10 +262,13 @@ def main() -> int:
     command = options.command
     if command[:1] == ["--"]:
         command = command[1:]
-    if not command:
-        parser.error("a server command is required")
+    if bool(command) == (options.url is not None):
+        parser.error("Provide either --url or a server command after --")
     return run_proxy(
-        command, record_path=options.record_path, replay_path=options.replay_path
+        command,
+        url=options.url,
+        record_path=options.record_path,
+        replay_path=options.replay_path,
     )
 
 
