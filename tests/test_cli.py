@@ -4,8 +4,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from typer.testing import CliRunner
 
+from evaltrace import __version__
 from evaltrace.cli import app
 from evaltrace.diff import Policy, load_policy
 from evaltrace.schema import load_json, save_json
@@ -588,11 +590,21 @@ def test_bash_completion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert script.read_text().strip() == shown.output.strip()
 
 
+def test_project_init_pins_installed_evaltrace(tmp_path: Path) -> None:
+    result = runner.invoke(app, ["init", "--project", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    workflow = tmp_path / ".github/workflows/evaltrace.yml"
+    steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["check"][
+        "steps"
+    ]
+    installs = [step["run"] for step in steps if "pip install" in step.get("run", "")]
+    assert __version__ == version("evaltrace")
+    assert installs == [f"python -m pip install evaltrace=={__version__}"]
+
+
 def test_project_init_preserves_user_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import yaml
-
     monkeypatch.chdir(tmp_path)
     root = Path("new workspace")
     result = runner.invoke(app, ["init", "--project", str(root)])

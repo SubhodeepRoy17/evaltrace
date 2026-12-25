@@ -2,6 +2,8 @@ from pathlib import Path
 
 import yaml
 
+from evaltrace import __version__
+
 
 def test_composite_action_metadata() -> None:
     path = Path(__file__).resolve().parents[1] / "action.yml"
@@ -11,7 +13,7 @@ def test_composite_action_metadata() -> None:
         "baseline_dir": "cassettes/baseline",
         "candidate_dir": "cassettes/candidate",
         "policy_path": "evaltrace.yaml",
-        "evaltrace_version": "latest",
+        "evaltrace_version": __version__,
         "comment_on_pr": "true",
         "fail_on_regression": "true",
     }

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import yaml
 
+from . import __version__
 from .policy import Policy
 
 _WORKFLOW = """name: EvalTrace
@@ -28,7 +29,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - run: python -m pip install evaltrace
+      - run: python -m pip install evaltrace==__VERSION__
       - name: Validate recordings and compare with the base branch
         working-directory: candidate
         shell: bash
@@ -54,7 +55,9 @@ def initialize(root: Path, *, project: bool) -> list[str]:
     files = {"evaltrace.yaml": yaml.safe_dump(Policy().model_dump(), sort_keys=False)}
     if project:
         files["cassettes/.gitkeep"] = ""
-        files[".github/workflows/evaltrace.yml"] = _WORKFLOW
+        files[".github/workflows/evaltrace.yml"] = _WORKFLOW.replace(
+            "__VERSION__", __version__
+        )
 
     created = []
     for name, content in files.items():

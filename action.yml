@@ -14,9 +14,9 @@ inputs:
     required: false
     default: 'evaltrace.yaml'
   evaltrace_version:
-    description: Exact PyPI version or latest
+    description: Exact EvalTrace PyPI version (for example, 1.2.0). Set latest to opt into upgrades.
     required: false
-    default: 'latest'
+    default: '1.2.0'
   comment_on_pr:
     description: Create or update a report comment on pull requests
     required: false
@@ -45,7 +45,7 @@ runs:
         VERSION: ${{ inputs.evaltrace_version }}
       run: |
         package=evaltrace
-        if [[ -n "$VERSION" && "$VERSION" != latest ]]; then
+        if [[ "$VERSION" != latest ]]; then
           if [[ ! "$VERSION" =~ ^[vV]?[0-9][a-zA-Z0-9._!+-]*$ ]]; then
             echo "::error::Expected an exact EvalTrace version or latest."
             exit 2
