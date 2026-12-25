@@ -1,48 +1,35 @@
 <div align="center">
 
-# EvalTrace
+<table align="center"><tr><td align="left">
 
-**Deterministic replay and regression firewall for tool-calling AI agents**
+```text
+██████ ██  ██ ▄████▄ ██     ██████ █████▄ ▄████▄ ▄█████ ██████
+██     ██  ██ ██  ██ ██       ██   ██  ██ ██  ██ ██     ██
+█████  ██  ██ ██████ ██       ██   █████▀ ██████ ██     █████
+██     ▀█▄▄█▀ ██  ██ ██       ██   ██ ██  ██  ██ ██     ██
+██████  ▀██▀  ██  ██ ██████   ██   ██  ██ ██  ██ ▀█████ ██████
+```
 
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
-[![License MIT](https://img.shields.io/badge/License-MIT-14866D?style=flat-square)](LICENSE)
-[![CI status placeholder](https://img.shields.io/badge/CI-placeholder-64748B?style=flat-square)](https://github.com/SubhodeepRoy17/evaltrace/actions/workflows/ci.yml)
-![PyPI placeholder](https://img.shields.io/badge/PyPI-placeholder-64748B?style=flat-square)
+</td></tr></table>
 
-[Quickstart](#60-second-quickstart) · [MCP proxy](#zero-code-mcp-proxy) · [pytest](#native-pytest-plugin) · [Policy](#regression-policy) · [GitHub Actions](#github-actions)
+**Deterministic replay & regression firewall for tool-calling AI agents**
+
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
+[![License MIT](https://img.shields.io/badge/License-MIT-E95420?style=flat-square)](LICENSE)
+[![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-772953?style=flat-square)](#mcp-proxy)
+[![Pytest](https://img.shields.io/badge/Pytest-Plugin-0A83CD?style=flat-square&logo=pytest&logoColor=white)](#pytest-plugin)
+
+**[Quickstart](#quickstart) · [Why EvalTrace?](#why-evaltrace) · [MCP Proxy](#mcp-proxy) · [Pytest Plugin](#pytest-plugin) · [Policy](#policy) · [CI/CD](#cicd)**
 
 </div>
 
-## Why EvalTrace?
+## Quickstart
 
-Your booking agent used to look up a room once. After a prompt change, it retries the same lookup three times and calls a payment tool. EvalTrace shows which calls changed and can fail the pull request even if the agent still returns the expected answer.
+Record a tool call, replay it offline, and compare two runs in about a minute. No API key required.
 
-| Task | Live API Testing | EvalTrace |
-| --- | --- | --- |
-| Reproduce a failure | Recreate the original service state | Replay saved tool results and errors |
-| Repeat a test | Spend quota and repeat side effects | Skip the recorded tool bodies |
-| Review a prompt change | Inspect two runs by hand | Compare tool order, arguments, loops, cost, and latency |
-| Enforce a budget | Check usage after the run | Fail CI when recorded cost exceeds your threshold |
+### 01 / Install from source
 
-A **cassette** is a JSON file containing an ordered list of tool calls and run metadata. **Replay** checks an agent against one cassette. **Diff** compares two independently recorded runs.
-
-```text
-           +-----------------------------+
-Agent <--> |          EvalTrace          | <--> Cassette JSON
-           | Record / Replay / MCP Proxy |          |
-           +-----------------------------+          | baseline + candidate
-                                                    v
-                                               Diff Engine
-                                                    |
-                                                    v
-                                             GitHub PR Gate
-```
-
-## 60-second quickstart
-
-### 1. Install from source
-
-Use Python 3.11+ and a Bash shell. The `dev` extra includes pytest for the examples below.
+Use Python 3.11+ in Bash. The `dev` extra includes pytest.
 
 ```bash
 git clone https://github.com/SubhodeepRoy17/evaltrace.git
@@ -52,9 +39,11 @@ source .venv/bin/activate
 python -m pip install -e '.[dev]'
 ```
 
-### 2. Record a call and replay it offline
+Run `evaltrace` for the command menu or `evaltrace --no-banner --help` for compact help.
 
-Run this from the repository root. The tool prints **once** across two calls. No API key is required.
+### 02 / Record once, replay offline
+
+Paste this into your shell from the repository root. The first call writes a JSON **cassette** with the tool name, arguments, result, and timing. The second call reads the saved result.
 
 ```bash
 python - <<'PY'
@@ -74,47 +63,108 @@ with replay("cassettes/booking.json"):
 PY
 ```
 
-`@trace` works with sync and async functions. Use JSON-compatible values and wrap every external call you want to skip, including model requests. Code outside traced functions still runs.
-
-### 3. Inspect your cassette and compare two runs
-
-```bash
-evaltrace doctor cassettes/booking.json
-evaltrace diff examples/cassettes/baseline.json examples/cassettes/candidate.json
+```text
+Looking up rooms in Lisbon
 ```
 
-`doctor` validates the schema and prints event count, unique tool count, total cost, and summed tool latency. It exits **1** for unreadable files, invalid data, or suspected secrets. Potential email addresses, phone numbers, and US Social Security numbers produce warnings. Review recordings before sharing them. Pattern matching can miss sensitive data.
+Only one lookup runs. Use `@trace` on sync or async functions with JSON-compatible inputs and outputs. Wrap each external call you want to skip, including model requests.
 
-The sample diff passes. The city changed from Lisbon to Porto, cost rose 10%, and tool latency fell 10%. The default cost limit is 20%.
+### 03 / Inspect and compare
 
-## Replay and diff
+Check a recording before sharing it. This example uses the [sample baseline](examples/cassettes/baseline.json) so the timing is reproducible.
 
-**Strict replay** is the default. It checks the tool name, bound JSON arguments, and call order. A changed, extra, or missing call raises `CassetteMismatchError`. Each event can be consumed once.
+```console
+$ evaltrace doctor examples/cassettes/baseline.json
+Events: 1
+Unique tools: 1
+Total cost: $0.010000
+Total latency: 100.00 ms
+No potential secrets or PII detected.
+```
 
-**Fuzzy replay** allows reordering and ignores `timestamp`, `uuid`, and `request_id` at any depth. To replace those defaults, pass your own set of volatile keys.
+`doctor` exits **1** for unreadable files, schema errors, or suspected credentials. Possible email addresses, phone numbers, and US Social Security numbers produce warnings. Review the file yourself too, since pattern matching can miss sensitive data.
+
+```console
+$ evaltrace diff examples/cassettes/baseline.json examples/cassettes/candidate.json
+Evaltrace | PASS
+0 added, 0 removed, 0 reordered, 1 argument changes, 0 loops, 0 failures
+Cost +10.00%  |  Latency -10.00%
+
+Argument diffs
+  - find_room #1 /city  "Lisbon" -> "Porto"
+```
+
+**Why did this pass?** The city changed and cost rose 10%. The default policy reports argument changes and allows cost increases up to 20%. Strict replay would reject the changed city.
+
+## Why EvalTrace?
+
+An agent can return the right booking confirmation after making three redundant lookups. EvalTrace lets you test the calls behind the answer.
+
+| Record | Replay | Compare |
+| --- | --- | --- |
+| **Python** · Trace sync and async tools with `@trace`. | **Offline** · Reuse recorded results and errors without rerunning traced tools. | **CLI** · Inspect call order, argument changes, loops, and cost. |
+| **MCP** · Capture stdio tool calls without editing the server. | **pytest** · Give each test a cassette through one fixture. | **CI/CD** · Fail on policy violations and update a PR comment. |
+
+<details>
+<summary>How the pieces fit together</summary>
+
+A **cassette** is a JSON file containing an ordered list of tool calls and run metadata. **Replay** checks an agent against one cassette. **Diff** compares two independently recorded runs.
+
+```text
+           +-----------------------------+
+Agent <--> |          EvalTrace          | <--> Cassette JSON
+           | Record / Replay / MCP Proxy |          |
+           +-----------------------------+          | baseline + candidate
+                                                    v
+                                               Diff Engine
+                                                    |
+                                                    v
+                                             GitHub PR Gate
+```
+
+</details>
+
+### Replay and reports
+
+**Strict replay** checks the tool name, bound JSON arguments, and call order. A changed, extra, or missing call raises `CassetteMismatchError`. Each recorded call can be consumed once.
+
+<details>
+<summary>Fuzzy replay with volatile arguments</summary>
+
+Fuzzy mode allows reordered calls and ignores `timestamp`, `uuid`, and `request_id` at any depth. Pass `volatile_keys` to replace the default set. This example reuses the quickstart cassette and ignores a new request nonce.
 
 ```python
-from examples.simple_agent import find_room
+from evaltrace.recorder import trace
 from evaltrace.replayer import replay
 
+@trace
+def find_room(city: str, nonce: str) -> dict[str, str]:
+    raise AssertionError("Live lookup during replay")
+
 with replay("cassettes/booking.json", mode="fuzzy", volatile_keys={"nonce"}):
-    find_room("Lisbon")
+    assert find_room("Lisbon", nonce="req-42") == {"room": "B12"}
 ```
 
-**Diff** matches identical calls first, then pairs remaining calls by tool name in order. It reports argument changes, reordering, and latency changes without failing on those differences alone. It does not grade the contents of tool results.
+</details>
+
+<details>
+<summary>HTML report preview · timelines, argument changes, and failures</summary>
 
 ```bash
 evaltrace diff examples/cassettes/baseline.json examples/cassettes/candidate.json \
   --policy evaltrace.yaml --format html --output report.html
 ```
 
-Choose `terminal` (default), `markdown`, or `html`. Omit `--output` to print to stdout. The self-contained HTML report includes both call timelines and expandable argument diffs. The CLI writes the report even on a policy failure.
+Open `report.html` in a browser. The self-contained file works offline. For the sample pair, the header shows **PASS** · cost **+10.00%** · latency **−10.00%** · **0 loops**.
 
-| `evaltrace diff` exit code | Meaning |
-| --- | --- |
-| `0` | Policy passed |
-| `1` | Policy failed |
-| `2` | Invalid input, usage error, or report write failure |
+| Tool-call timeline | Baseline | Candidate |
+| --- | --- | --- |
+| Call #1 | `find_room` · 100.00 ms | `find_room` · 90.00 ms |
+| Expanded `/city` argument | `"Lisbon"` | `"Porto"` |
+
+Expand individual argument changes to inspect the JSON values. Failed reports highlight policy violations and affected calls.
+
+</details>
 
 <details>
 <summary>Python API and cassette fields</summary>
@@ -138,7 +188,7 @@ print(format_terminal(report))
 
 </details>
 
-## Zero-code MCP proxy
+## MCP Proxy
 
 For a stdio server normally launched as `python server.py`, set your MCP client's server command to the first line. End the recording session, then switch to the second line.
 
@@ -149,7 +199,7 @@ evaltrace proxy --replay cassettes/mcp.json -- python server.py
 
 Keep the `--` before the server command. Both modes launch the server and forward initialization, tool discovery, and notifications. Replay answers `tools/call` locally in recorded order. A mismatch returns a JSON-RPC error without forwarding the request. Omit both flags for plain forwarding.
 
-## Native pytest plugin
+## Pytest Plugin
 
 The installed package registers a pytest plugin automatically. Save this as `tests/test_booking.py`.
 
@@ -171,9 +221,9 @@ pytest tests/test_booking.py --evaltrace-mode=replay
 
 The fixture yields a `Path`. Recording replaces `tests/cassettes/test_booking.json`. Replay is strict and fails if the cassette is missing. Use unique test names across modules because they share the same cassette directory. The default `--evaltrace-mode=off` runs tools normally. Tests that omit the fixture are unaffected.
 
-## Regression policy
+## Policy
 
-Run `evaltrace init` in a new project to create `evaltrace.yaml`. It refuses to overwrite an existing file. The CLI uses the current directory's policy when present, otherwise the defaults below. Use `--policy PATH` to select another file.
+Run `evaltrace init` in a new project to create `evaltrace.yaml`. It preserves existing files. The CLI reads the policy from the current directory or uses the defaults below.
 
 ```yaml
 fail_on_new_tool: true
@@ -182,6 +232,9 @@ max_cost_increase_pct: 20.0
 max_loops: 2
 ```
 
+<details>
+<summary>Advanced evaltrace.yaml options and threshold behavior</summary>
+
 | Field | When the candidate fails |
 | --- | --- |
 | `fail_on_new_tool` | A tool name appears for the first time and this check is enabled. |
@@ -189,7 +242,34 @@ max_loops: 2
 | `max_cost_increase_pct` | Total cost grows by more than the limit. Any positive cost above a zero baseline fails. |
 | `max_loops` | The same tool and arguments occur more than this many times, even with intervening calls. The default allows two and fails on the third. |
 
-## GitHub Actions
+Use `--policy PATH` to select a different YAML file. Partial files inherit the remaining defaults. For example, to allow new tools and tighten the cost limit, save this as `review.yaml`.
+
+```yaml
+fail_on_new_tool: false
+max_cost_increase_pct: 5.0
+```
+
+```bash
+evaltrace diff examples/cassettes/baseline.json examples/cassettes/candidate.json --policy review.yaml
+```
+
+This comparison exits **1** because the sample cost rose 10%. Supply `total_cost_usd` in recording metadata to enable meaningful cost comparisons. EvalTrace does not calculate API prices.
+
+</details>
+
+## CI/CD
+
+`evaltrace diff` matches identical calls first, then pairs remaining calls by tool name in order. Argument changes, reordered calls, and latency changes alone do not fail the comparison. Tool result contents are not graded.
+
+Choose `--format terminal` (default), `--format markdown`, or `--format html`. Add `--output PATH` to save the report even when the policy fails.
+
+| `evaltrace diff` exit code | Meaning |
+| --- | --- |
+| `0` | Policy passed |
+| `1` | Policy failed |
+| `2` | Invalid input, usage error, or report write failure |
+
+### GitHub Actions
 
 Save as `.github/workflows/evaltrace.yml`. This workflow compares the checked-in examples. For your agent, point `baseline` at a reviewed recording and generate `candidate` in a preceding step. The action compares existing files.
 
@@ -217,7 +297,8 @@ jobs:
 
 The [composite action](action.yml) writes Markdown to the job summary and exposes the report path as `steps.evaltrace.outputs.report`. With a writable `github_token` input or `GITHUB_TOKEN` environment variable, it creates or updates a PR comment before enforcing the policy. The snippet skips comments on fork PRs. Make the `compare` check required to block merges on failure.
 
-### Example PR comment
+<details>
+<summary>Example PR comment · sample booking run</summary>
 
 Generated with `--format markdown` from the [baseline](examples/cassettes/baseline.json) and [candidate](examples/cassettes/candidate.json).
 
@@ -234,6 +315,8 @@ Generated with `--format markdown` from the [baseline](examples/cassettes/baseli
 > ```
 >
 > </details>
+
+</details>
 
 ## Roadmap
 
