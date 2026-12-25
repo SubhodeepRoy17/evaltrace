@@ -1,0 +1,5 @@
+fail_on_new_tool: true
+fail_on_missing_tool: true
+max_cost_increase_pct: 20.0
+# Maximum occurrences of the same tool and arguments across the candidate.
+max_loops: 2
