@@ -117,7 +117,7 @@ The action writes Markdown to the job summary and exposes the file path as `step
 
 ## Contributing
 
-From an activated virtual environment, install the development dependencies and run the suite.
+The Python package lives in `src/evaltrace/`. Tests and runnable examples live in `tests/` and `examples/`. From an activated virtual environment, install the development dependencies and run the suite.
 
 ```bash
 python -m pip install -e '.[dev]'
