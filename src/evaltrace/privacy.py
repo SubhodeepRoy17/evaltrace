@@ -1,7 +1,9 @@
 """Shared sensitive-data checks for inspecting and sanitizing saved cassettes."""
 
+import hmac
 import json
 import math
+import os
 import re
 from collections.abc import Iterator
 from typing import Any, Self
@@ -11,6 +13,8 @@ from pydantic import (
     ConfigDict,
     JsonValue,
     PrivateAttr,
+    SecretBytes,
+    SecretStr,
     SerializerFunctionWrapHandler,
     model_serializer,
 )
@@ -35,28 +39,96 @@ def _scrub_text(text: str, patterns: _Patterns) -> str:
     return text
 
 
-def _scrub(value: Any, patterns: _Patterns) -> JsonValue:
+def fingerprint_key() -> bytes | None:
+    """Read once per session. An unset or empty key disables fingerprinting."""
+    key = os.environ.get("EVALTRACE_FINGERPRINT_KEY")
+    return key.encode() if key else None
+
+
+def _scrub(
+    value: Any,
+    patterns: _Patterns,
+    masked: list[str] | None = None,
+    path: tuple[str | int, ...] = (),
+) -> JsonValue:
     if isinstance(value, BaseModel):
         value = value.model_dump(mode="json")
     if isinstance(value, dict):
         if not all(isinstance(key, str) for key in value):
             return "[UNSERIALIZABLE]"
-        return {
-            _scrub_text(key, patterns): _MASK
-            if _private_key.search(key)
-            else _scrub(item, patterns)
-            for key, item in value.items()
-        }
+        result = {}
+        for key, item in value.items():
+            safe_key = _scrub_text(key, patterns)
+            if masked is not None and key != safe_key:
+                masked.append(json.dumps([path, "key", key]))
+            if _private_key.search(key):
+                if masked is not None:
+                    masked.append(
+                        json.dumps(
+                            [(*path, key), "field", item],
+                            sort_keys=True,
+                            default=_json_secret,
+                        )
+                    )
+                result[safe_key] = _MASK
+            else:
+                result[safe_key] = _scrub(item, patterns, masked, (*path, key))
+        return result
     if isinstance(value, (list, tuple)):
-        return [_scrub(item, patterns) for item in value]
+        return [
+            _scrub(item, patterns, masked, (*path, i)) for i, item in enumerate(value)
+        ]
     if isinstance(value, str):
-        return _scrub_text(value, patterns)
+        safe = _scrub_text(value, patterns)
+        if masked is not None and safe != value:
+            masked.append(json.dumps([path, "text", value]))
+        return safe
     if value is None or isinstance(value, int):
         return value
     if isinstance(value, float) and math.isfinite(value):
         return value
     # Never consume a tool's iterator or call repr on opaque objects.
     return "[UNSERIALIZABLE]"
+
+
+def _json_secret(value: Any) -> Any:
+    # Only the transient HMAC input can unwrap a masked credential.
+    if isinstance(value, (SecretStr, SecretBytes)):
+        return value.get_secret_value()
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, bytes):
+        return {"bytes": value.hex()}
+    return "[UNSERIALIZABLE]"
+
+
+def snapshot_arguments(
+    arguments: Any, patterns: _Patterns, key: bytes | None
+) -> tuple[JsonValue, str | None]:
+    """Keep only the sanitized snapshot and one digest of path-bound masked values."""
+    if key is None:
+        return redact(arguments, patterns=patterns), None
+    masked: list[str] = []
+    try:
+        snapshot = _scrub(arguments, patterns, masked)
+    except Exception:
+        # Match the recorder's fallback for non-JSON objects and cycles.
+        return redact(arguments, patterns=patterns), None
+    if not masked:
+        return snapshot, None
+    # JSON escapes embedded newlines; sorting makes dict insertion order irrelevant.
+    data = "\n".join(sorted(masked)).encode()
+    return snapshot, hmac.digest(key, data, "sha256").hex()
+
+
+def fingerprint_matches(
+    expected: str | None, actual: str | None, key: bytes | None
+) -> bool:
+    # Legacy recordings have no fingerprint. Never silently accept a missing
+    # actual digest when verification is enabled and the recording has one.
+    if key is None or expected is None:
+        return True
+    return actual is not None and hmac.compare_digest(expected, actual)
 
 
 def redact(value: Any, *, patterns: _Patterns | None = None) -> JsonValue:

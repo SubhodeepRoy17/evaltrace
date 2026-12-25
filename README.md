@@ -146,6 +146,12 @@ EVALTRACE_MODE=off python agent.py
 - `@trace` accepts a metadata mapping or a synchronous callback taking zero arguments or the tool’s arguments. EvalTrace snapshots and redacts metadata during recording only. A failing provider leaves metadata empty. Metadata does not affect replay matching.
 - Readers predating event metadata, including the PyPI 1.0.0 release, reject events with nonempty metadata. Empty metadata is omitted from saved traces.
 
+## Security & Privacy Limitations
+
+- **Strict replay compares sanitized arguments.** Different passwords or API keys can both become `[REDACTED]` and match by default. To detect changes, set `EVALTRACE_FINGERPRINT_KEY` to the same private, randomly generated secret before recording and strict replay. Keep it in your local or CI secret store and out of version control.
+- **Fingerprinting is opt-in.** For calls with masked JSON arguments, EvalTrace stores one HMAC-SHA-256 digest in `args_fingerprint`. A changed credential or wrong key causes a mismatch. An unset or empty key, fuzzy replay, and older events without fingerprints use sanitized matching only. Re-record older cassettes to enable verification. The MCP proxy also checks fingerprints when configured.
+- **Replay returns the stored result.** The live caller gets the original result. EvalTrace redacts recognized credentials and custom pattern matches before storage, so replay intentionally returns masked values in their place. Review cassettes with `evaltrace doctor` before sharing. Unrecognized sensitive data can still appear in recordings.
+
 ## Terminal Command Reference
 
 Run these Bash examples from the EvalTrace repository root after [installation](#install-from-source). Run `evaltrace init` once if the checkout has no policy. Use `evaltrace --no-banner --help` for compact help and `evaltrace diff --help` for command-specific options.
@@ -486,7 +492,7 @@ Agent <--> |          EvalTrace          | <--> Cassette JSON
 
 ### Replay and reports
 
-**Strict replay** checks the tool name, bound JSON arguments, and call order. A changed, extra, or missing call raises `CassetteMismatchError`. Each recorded call can be consumed once.
+**Strict replay** checks the tool name, sanitized bound JSON arguments, and call order. See [credential fingerprinting](#security--privacy-limitations) for optional verification. A changed, extra, or missing call raises `CassetteMismatchError`. Each recorded call can be consumed once.
 
 <details>
 <summary>Fuzzy replay with volatile arguments</summary>
@@ -543,7 +549,7 @@ print(format_terminal(report))
 - `record(path, metadata=None, *, policy=None)` yields a `Cassette` and saves it on exit. `replay(path, mode="strict", *, volatile_keys=..., policy=None, fault_rules=None, seed=None)` loads it for playback.
 - `load_json(path)` and `save_json(cassette, path)` read and write version `"1.0"` cassettes. The top-level fields are `version`, `metadata`, and `events`.
 - Metadata accepts `model`, `prompt_hash`, `timestamp`, `total_tokens`, and `total_cost_usd`. Supply usage and cost yourself. Both default to zero.
-- Each event has `id`, `tool_name`, `args`, `result`, `error`, `latency_ms`, `timestamp`, and optional `metadata`. Replay restores supported built-in exceptions and uses `RuntimeError` for unknown types.
+- Each event has `id`, `tool_name`, `args`, `result`, `error`, `latency_ms`, `timestamp`, and optional `metadata` and `args_fingerprint`. Replay restores supported built-in exceptions and uses `RuntimeError` for unknown types.
 - `diff_cassettes(baseline, candidate, policy=None)` returns a `DiffReport`. Pass `load_policy()` to read `evaltrace.yaml` explicitly in Python. All four formatters accept a report and return a string.
 
 </details>

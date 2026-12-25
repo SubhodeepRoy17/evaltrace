@@ -19,7 +19,13 @@ import yaml
 
 from .mcp_http import HTTPTransport
 from .policy import project_policy
-from .privacy import Redactor, redact
+from .privacy import (
+    Redactor,
+    fingerprint_key,
+    fingerprint_matches,
+    redact,
+    snapshot_arguments,
+)
 from .schema import Cassette, ToolCallEvent, load_json, save_json
 
 
@@ -44,6 +50,7 @@ class _Session:
     def __init__(
         self, record_path: str | Path | None, replay_path: str | Path | None
     ) -> None:
+        self.key = fingerprint_key()
         self.patterns = project_policy().patterns
         self.safe = Redactor(self.patterns)
         self.record_path = record_path
@@ -75,7 +82,9 @@ class _Session:
         if not isinstance(params, dict):
             params = {}
         name = params.get("name")
-        args = redact(params.get("arguments", {}), patterns=self.patterns)
+        args, digest = snapshot_arguments(
+            params.get("arguments", {}), self.patterns, self.key
+        )
         if (
             not isinstance(name, str)
             or not isinstance(args, dict)
@@ -85,11 +94,14 @@ class _Session:
                 return None
             reply = _error("Invalid tools/call request", -32602)
         elif self.remaining is not None:
-            reply = self._play(name, args)
+            reply = self._play(name, args, digest)
         else:
             if self.recording is not None:
                 event = ToolCallEvent(
-                    id=str(len(self.recording.events) + 1), tool_name=name, args=args
+                    id=str(len(self.recording.events) + 1),
+                    tool_name=name,
+                    args=args,
+                    args_fingerprint=digest,
                 )
                 self.recording.events.append(event)
                 self.pending[rpc_id] = event, perf_counter_ns()
@@ -98,7 +110,9 @@ class _Session:
             reply["error"] = self.safe.clean(reply["error"])
         return json.dumps({"jsonrpc": "2.0", "id": rpc_id, **reply}).encode() + b"\n"
 
-    def _play(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def _play(
+        self, name: str, args: dict[str, Any], digest: str | None
+    ) -> dict[str, Any]:
         if not self.remaining:
             return _error(
                 f"Cassette mismatch: no recorded call left for {self.safe.text(name)}"
@@ -112,6 +126,8 @@ class _Session:
                 f"Cassette mismatch: expected {self.safe.text(event.tool_name)} {self.safe.clean(event.args)}, "
                 f"got {self.safe.text(name)} {self.safe.clean(args)}"
             )
+        if not fingerprint_matches(event.args_fingerprint, digest, self.key):
+            return _error("Cassette mismatch: credential fingerprint mismatch")
         self.remaining.popleft()
         if event.error is None:
             return {"result": event.result}
@@ -241,8 +257,12 @@ def run_proxy(
             _http_pump(transport, session)
             return 0
 
+        env = os.environ.copy()
+        env.pop("EVALTRACE_FINGERPRINT_KEY", None)
         process = stack.enter_context(
-            subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env
+            )
         )
         stack.callback(session.save)
         assert process.stdin is not None

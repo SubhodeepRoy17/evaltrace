@@ -27,6 +27,9 @@ class ToolCallEvent(_TraceModel):
     id: str
     tool_name: str
     args: dict[str, JsonValue]
+    args_fingerprint: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", repr=False
+    )
     result: JsonValue = None
     error: str | None = None
     latency_ms: float = Field(default=0, ge=0)
@@ -37,6 +40,8 @@ class ToolCallEvent(_TraceModel):
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         # Keep ordinary events readable by older, strict cassette readers.
         data = handler(self)
+        if self.args_fingerprint is None:
+            data.pop("args_fingerprint", None)
         if not self.metadata:
             data.pop("metadata", None)
         return data

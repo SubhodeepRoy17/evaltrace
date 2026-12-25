@@ -12,7 +12,13 @@ from typing import Any, NamedTuple, ParamSpec, TypeVar, cast, overload
 from pydantic import JsonValue
 
 from .policy import Policy, project_policy
-from .privacy import _Patterns, _scrub_text, redact as redact
+from .privacy import (
+    _Patterns,
+    _scrub_text,
+    fingerprint_key,
+    snapshot_arguments,
+    redact as redact,
+)
 from .replayer import _active_replay
 from .schema import Cassette, CassetteMetadata, ToolCallEvent, save_json
 
@@ -24,6 +30,7 @@ _Metadata = Mapping[str, Any] | Callable[..., Mapping[str, Any]]
 class _Recording(NamedTuple):
     cassette: Cassette
     patterns: _Patterns
+    key: bytes | None
 
 
 _active: ContextVar[_Recording | None] = ContextVar("evaltrace", default=None)
@@ -47,7 +54,7 @@ def record(
             }
         )
     )
-    token = _active.set(_Recording(cassette, patterns))
+    token = _active.set(_Recording(cassette, patterns, fingerprint_key()))
     try:
         yield cassette
     except BaseException as exc:
@@ -67,7 +74,8 @@ def _snapshot_args(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     patterns: _Patterns,
-) -> dict[str, JsonValue]:
+    key: bytes | None,
+) -> tuple[dict[str, JsonValue], str | None]:
     try:
         arguments = inspect.signature(func).bind(*args, **kwargs).arguments
     except (TypeError, ValueError):
@@ -88,8 +96,8 @@ def _snapshot_args(
                 and next(iter(arguments.values())) is args[0]
             ):
                 arguments.pop(next(iter(arguments)))
-    snapshot = redact(arguments, patterns=patterns)
-    return snapshot if isinstance(snapshot, dict) else {"args": snapshot}
+    snapshot, digest = snapshot_arguments(arguments, patterns, key)
+    return (snapshot if isinstance(snapshot, dict) else {"args": snapshot}), digest
 
 
 def _snapshot_metadata(
@@ -119,17 +127,21 @@ def _snapshot_metadata(
 def _capture(
     cassette: Cassette,
     patterns: _Patterns,
+    key: bytes | None,
     name: str,
     metadata: _Metadata | None,
     func: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Iterator[ToolCallEvent]:
+    info = _snapshot_metadata(metadata, args, kwargs, patterns)
+    snapshot, digest = _snapshot_args(func, args, kwargs, patterns, key)
     event = ToolCallEvent(
         id=str(len(cassette.events) + 1),
         tool_name=name,
-        metadata=_snapshot_metadata(metadata, args, kwargs, patterns),
-        args=_snapshot_args(func, args, kwargs, patterns),
+        metadata=info,
+        args=snapshot,
+        args_fingerprint=digest,
     )
     # Reserve the position before execution so concurrent calls keep invocation order.
     cassette.events.append(event)
@@ -193,7 +205,9 @@ def trace(
                     _R,
                     player.call(
                         tool_name,
-                        _snapshot_args(func, args, kwargs, player.patterns),
+                        *_snapshot_args(
+                            func, args, kwargs, player.patterns, player.key
+                        ),
                     ),
                 )
             session = _active.get()
@@ -214,7 +228,8 @@ def trace(
             return cast(
                 _R,
                 player.call(
-                    tool_name, _snapshot_args(func, args, kwargs, player.patterns)
+                    tool_name,
+                    *_snapshot_args(func, args, kwargs, player.patterns, player.key),
                 ),
             )
         session = _active.get()

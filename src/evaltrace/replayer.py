@@ -13,7 +13,7 @@ from typing import Any, Literal
 from pydantic import JsonValue
 
 from .policy import FaultRule, Policy, filter_args, project_policy
-from .privacy import Redactor
+from .privacy import Redactor, fingerprint_key, fingerprint_matches
 from .schema import Cassette, load_json
 
 _DEFAULT_VOLATILE = frozenset({"timestamp", "uuid", "request_id"})
@@ -106,6 +106,7 @@ class _Replayer:
         self.rules = rules
         self.calls: Counter[str] = Counter()
         self.random = Random(seed)
+        self.key = None if fuzzy else fingerprint_key()
         self.patterns = policy.patterns
         self.safe = Redactor(self.patterns)
         self.paths = policy.ignore_fields if fuzzy else []
@@ -137,11 +138,18 @@ class _Replayer:
             )
             raise _FAULT_TYPES[rule.error_type](self.safe.text(message))
 
-    def call(self, tool_name: str, args: dict[str, JsonValue]) -> JsonValue:
+    def call(
+        self, tool_name: str, args: dict[str, JsonValue], digest: str | None
+    ) -> JsonValue:
         filtered = filter_args(args, self.paths, self.ignored)
         actual = _canonical(filtered)
         for index, event in enumerate(self.remaining):
             if event.tool_name == tool_name and _canonical(event.args) == actual:
+                if not fingerprint_matches(event.args_fingerprint, digest, self.key):
+                    self.mismatched = True
+                    raise CassetteMismatchError(
+                        f"Credential fingerprint mismatch for tool {self.safe.text(tool_name)!r}"
+                    )
                 # Consume even failed calls. Repeated fuzzy matches use recording order.
                 del self.remaining[index]
                 if self.rules:

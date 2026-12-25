@@ -356,3 +356,23 @@ def test_live_http_errors_scrub_nested_data(
     assert reply["id"] == 9 and reply["error"]["code"] == -32602
     assert reply["error"]["data"] == [{"password": "[REDACTED]", "note": "[REDACTED]"}]
     assert "rawToken" not in json.dumps(reply)
+
+
+def test_mcp_fingerprint_verification(remote, tmp_path: Path, monkeypatch) -> None:
+    url, requests = remote
+    path = tmp_path / "secure.json"
+    monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "fake-hmac-key")
+    http_proxy(url, call(1, "apply", password="first-pass"), "--record", str(path))
+    assert (
+        "first-pass" not in path.read_text() and "fake-hmac-key" not in path.read_text()
+    )
+    messages = http_proxy(
+        url,
+        call(2, "apply", password="other-pass")
+        + call(3, "apply", password="first-pass"),
+        "--replay",
+        str(path),
+    )
+    assert "fingerprint" in messages[0]["error"]["message"]
+    assert "other-pass" not in json.dumps(messages)
+    assert "result" in messages[1] and len(requests) == 1

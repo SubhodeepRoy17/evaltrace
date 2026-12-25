@@ -3,7 +3,7 @@ from pathlib import Path
 from random import getstate
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from typer.testing import CliRunner
 
 from evaltrace import FaultRule, InjectedFault, RateLimitError
@@ -370,3 +370,122 @@ def test_pii_masking_does_not_change_replay_matching(tmp_path: Path) -> None:
             fetch("second@example.org")
         assert "example.org" not in str(caught.value)
         assert fetch("first@example.org") == "first@example.org"
+
+
+def test_unkeyed_strict_replay_preserves_sanitized_matching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("EVALTRACE_FINGERPRINT_KEY", raising=False)
+    path = tmp_path / "old.json"
+
+    @trace
+    def login(password: str) -> dict[str, str]:
+        return {"token": "live-token", "status": "ok"}
+
+    with record(path):
+        assert login("before")["token"] == "live-token"
+    assert "args_fingerprint" not in path.read_text()
+    assert "live-token" not in path.read_text()
+    with replay(path):
+        assert login("after") == {"token": "[REDACTED]", "status": "ok"}
+    monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "new-key")
+    with replay(path):
+        assert login("after")["status"] == "ok"
+
+
+def test_strict_fingerprints_are_deterministic_and_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evaltrace.schema import load_json
+
+    key = "fake-fingerprint-key"
+    monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", key)
+    monkeypatch.chdir(tmp_path)
+    Path("evaltrace.yaml").write_text("custom_redaction_patterns: ['corp-[0-9]+']")
+    path = tmp_path / "secure.json"
+    live = []
+
+    @trace
+    def query(api_key: str, options: list[dict[str, str]]) -> int:
+        live.append(1)
+        return 42
+
+    fields = {
+        "password": "fake-pass",
+        "header": "Bearer fake-token",
+        "note": "corp-123",
+    }
+    reordered = dict(reversed(fields.items()))
+    with record(path):
+        query("fake-api", [fields])
+        query(options=[reordered], api_key="fake-api")
+    first, second = load_json(path).events
+    assert first.args_fingerprint and len(first.args_fingerprint) == 64
+    assert first.args_fingerprint == second.args_fingerprint
+    assert first.args["api_key"] == "[REDACTED]"
+    secrets = [key, "fake-api", "fake-pass", "fake-token", "corp-123"]
+    assert all(secret not in path.read_text() for secret in secrets)
+
+    with replay(path):
+        for api_key, overrides in [
+            ("other-api", {}),
+            ("fake-api", {"password": "other-pass"}),
+            ("fake-api", {"header": "Bearer other-token"}),
+            ("fake-api", {"note": "corp-456"}),
+            ("fake-api", {"note": "[REDACTED]"}),
+        ]:
+            with pytest.raises(CassetteMismatchError, match="fingerprint") as caught:
+                query(api_key, [{**fields, **overrides}])
+            assert all(
+                secret not in str(caught.value)
+                for secret in [*secrets, "other-", "corp-456", first.args_fingerprint]
+            )
+        assert query("fake-api", [reordered]) == 42
+        assert query("fake-api", [fields]) == 42
+    assert live == [1, 1]
+
+
+def test_async_fingerprint_scope_and_wrong_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "async.json"
+
+    @trace
+    async def read(value: str) -> str:
+        return "saved"
+
+    async def exercise() -> None:
+        monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "original")
+        with record(path):
+            await read("sk-first")
+        with replay(path):
+            assert await read("sk-first") == "saved"
+        monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "rotated")
+        with pytest.raises(CassetteMismatchError, match="fingerprint"), replay(path):
+            await read("sk-first")
+        with replay(path, mode="fuzzy"):
+            assert await read("sk-second") == "saved"
+        monkeypatch.delenv("EVALTRACE_FINGERPRINT_KEY")
+        with replay(path):
+            assert await read("sk-second") == "saved"
+
+    asyncio.run(exercise())
+
+
+def test_fingerprint_of_wrapped_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "test-only")
+    path = tmp_path / "wrapped.json"
+
+    @trace
+    def authenticate(password: SecretStr) -> bool:
+        return True
+
+    with record(path):
+        authenticate(SecretStr("private-value"))
+    assert "private-value" not in path.read_text()
+    with replay(path):
+        with pytest.raises(CassetteMismatchError, match="fingerprint"):
+            authenticate(SecretStr("different-value"))
+        assert authenticate(SecretStr("private-value"))
