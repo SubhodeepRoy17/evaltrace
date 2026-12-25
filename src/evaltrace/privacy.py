@@ -85,10 +85,16 @@ _CREDENTIAL = re.compile(
 _PII = {
     "email": re.compile(r"\b[\w.%+-]+@[\w.-]+\.[a-zA-Z]{2,}\b"),
     "SSN": re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
+    # Bare digit strings also represent epochs and IDs. Require phone
+    # formatting in free text, or an explicit country code for compact numbers.
     "phone": re.compile(
-        r"(?<!\w)(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4}\b"
+        r"(?<!\w)(?:\+1 ?\d{10}|(?:\+?1[ .-]?)?"
+        r"(?:\(\d{3}\)[ .-]?\d{3}[ .-]?|\d{3}([ .-])\d{3}\1)\d{4})\b"
     ),
 }
+
+
+_PHONE_FIELD = re.compile(r"^phone(?:_?number)?$", re.I)
 
 
 def scan(
@@ -107,6 +113,8 @@ def scan(
             if _CREDENTIAL_FIELD.search(key) and item not in (None, "", "[REDACTED]"):
                 yield "secret", field
             else:
+                if _PHONE_FIELD.fullmatch(key) and re.fullmatch(r"1?\d{10}", str(item)):
+                    yield "phone", field
                 yield from scan(item, patterns, field)
     elif isinstance(value, list):
         for index, item in enumerate(value):
@@ -125,7 +133,7 @@ _PEM = re.compile(
     r"-----BEGIN ([A-Z ]*PRIVATE KEY)-----.*?(?:-----END \1-----|\Z)", re.S
 )
 _PII_FIELD = re.compile(
-    r"^(?:e[-_]?mail|phone(?:_number)?|ssn|social_security_number)$", re.I
+    r"^(?:e[-_]?mail|phone(?:_?number)?|ssn|social_security_number)$", re.I
 )
 
 

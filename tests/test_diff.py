@@ -160,3 +160,48 @@ def test_invalid_policy_paths_and_patterns() -> None:
         Policy(ignore_fields=["args..timestamp"])
     with pytest.raises(ValidationError):
         Policy(custom_redaction_patterns=["[broken"])
+
+
+def test_result_changes_follow_matched_calls_and_respect_policy() -> None:
+    first, second = call("lookup", key="a"), call("lookup", key="b")
+    first.result = {"rows": [{"a/b": 1, "old": None}]}
+    second.result = {"ok": True}
+    old = run(first, second)
+    new = run(
+        second,
+        first.model_copy(update={"result": {"rows": [{"a/b": True, "new": None}]}}),
+    )
+    report = diff_cassettes(old, new)
+    assert report.passed and not report.arg_diffs
+    assert [(d.path, d.change) for d in report.result_diffs] == [
+        ("/rows/0/a~1b", "changed"),
+        ("/rows/0/new", "added"),
+        ("/rows/0/old", "removed"),
+    ]
+    assert all(
+        (d.baseline_index, d.candidate_index) == (0, 1) for d in report.result_diffs
+    )
+    assert not report.candidate_timeline[1].failed
+    strict = Policy(fail_on_result_change=True)
+    gated = diff_cassettes(old, new, strict)
+    assert not gated.passed and len(gated.failures) == 1
+    assert gated.candidate_timeline[1].failed and not gated.candidate_timeline[0].failed
+    assert diff_cassettes(old, old, strict).passed
+    assert not diff_cassettes(old, run(second, first)).result_diffs
+
+
+@pytest.mark.parametrize(
+    ("before", "after"), [(None, False), (1, True), ("ok", "error"), ([1], None)]
+)
+def test_root_result_diff_and_legacy_report(
+    before: JsonValue, after: JsonValue
+) -> None:
+    old = call("query")
+    old.result = before
+    new = old.model_copy(update={"result": after})
+    report = diff_cassettes(run(old), run(new))
+    (change,) = report.result_diffs
+    assert change.path == "" and change.change == "changed"
+    assert change.before == before and change.after == after
+    legacy = report.model_dump(exclude={"result_diffs"})
+    assert DiffReport.model_validate(legacy).result_diffs == []

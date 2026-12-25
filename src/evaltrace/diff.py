@@ -23,13 +23,17 @@ class CallMatch(_Model):
     candidate_index: int
 
 
-class ArgDiff(CallMatch):
-    """A change at a JSON Pointer path relative to the call's arguments."""
+class JsonDiff(CallMatch):
+    """A change at a JSON Pointer path relative to the call's arguments or result."""
 
     path: str
     change: Literal["added", "removed", "changed"]
     before: JsonValue = None
     after: JsonValue = None
+
+
+# Keep the original public import for argument diff consumers.
+ArgDiff = JsonDiff
 
 
 class Loop(_Model):
@@ -51,7 +55,8 @@ class DiffReport(Report):
     added_calls: list[ToolCallEvent]
     removed_calls: list[ToolCallEvent]
     reordered_calls: list[CallMatch]
-    arg_diffs: list[ArgDiff]
+    arg_diffs: list[JsonDiff]
+    result_diffs: list[JsonDiff] = Field(default_factory=list)
     loops_detected: list[Loop]
     cost_delta_pct: float | None
     latency_delta_pct: float | None
@@ -60,7 +65,7 @@ class DiffReport(Report):
     candidate_timeline: list[TimelineCall] = Field(default_factory=list)
 
     def _display_fields(self, safe: Redactor) -> dict[str, Any]:
-        def change(diff: ArgDiff) -> ArgDiff:
+        def change(diff: JsonDiff) -> JsonDiff:
             # A JSON Pointer may identify a leaf below a sensitive parent.
             parts = [
                 key.replace("~1", "/").replace("~0", "~")
@@ -90,6 +95,7 @@ class DiffReport(Report):
             "added_calls": [safe.event(e) for e in self.added_calls],
             "removed_calls": [safe.event(e) for e in self.removed_calls],
             "arg_diffs": [change(d) for d in self.arg_diffs],
+            "result_diffs": [change(d) for d in self.result_diffs],
             "loops_detected": [
                 loop.model_copy(
                     update={
@@ -139,7 +145,7 @@ def _match(old: list[ToolCallEvent], new: list[ToolCallEvent]) -> dict[int, int]
 
 def _changes(
     match: CallMatch, before: JsonValue, after: JsonValue, path: str = ""
-) -> Iterator[ArgDiff]:
+) -> Iterator[JsonDiff]:
     if isinstance(before, dict) and isinstance(after, dict):
         keys = sorted(before.keys() | after.keys())
     elif isinstance(before, list) and isinstance(after, list):
@@ -148,7 +154,7 @@ def _changes(
         after = {str(i): item for i, item in enumerate(after)}
     else:
         if type(before) is not type(after) or before != after:
-            yield ArgDiff(
+            yield JsonDiff(
                 **match.model_dump(),
                 path=path,
                 change="changed",
@@ -160,11 +166,11 @@ def _changes(
     for key in keys:
         child = path + "/" + key.replace("~", "~0").replace("/", "~1")
         if key not in before:
-            yield ArgDiff(
+            yield JsonDiff(
                 **match.model_dump(), path=child, change="added", after=after[key]
             )
         elif key not in after:
-            yield ArgDiff(
+            yield JsonDiff(
                 **match.model_dump(), path=child, change="removed", before=before[key]
             )
         else:
@@ -213,6 +219,7 @@ def diff_cassettes(
     removed = [event for i, event in enumerate(old) if i not in used]
     reordered = []
     changes = []
+    result_changes = []
     # Compare ranks among matched calls so an insertion alone is not a reorder.
     for rank, j in enumerate(sorted(matches)):
         i = matches[j]
@@ -222,6 +229,7 @@ def diff_cassettes(
         if i != matched_old[rank]:
             reordered.append(match)
         changes.extend(_changes(match, old[i].args, new[j].args))
+        result_changes.extend(_changes(match, old[i].result, new[j].result))
 
     loops = detect_loops(new, policy.max_loops)
     cost = percent_delta(
@@ -239,6 +247,10 @@ def diff_cassettes(
         failures.extend(
             f"Missing tool: {name}" for name in sorted(old_names - new_names)
         )
+    if policy.fail_on_result_change and result_changes:
+        count = len({d.candidate_index for d in result_changes})
+        noun = "call" if count == 1 else "calls"
+        failures.append(f"Tool results changed in {count} matched {noun}")
     for loop in loops:
         failures.append(
             f"Loop: {loop.tool_name} called {loop.count} times with identical arguments (limit {policy.max_loops})"
@@ -257,6 +269,10 @@ def diff_cassettes(
     ) -> list[TimelineCall]:
         changed = {
             d.candidate_index if candidate_side else d.baseline_index for d in changes
+        }
+        result_changed = {
+            d.candidate_index if candidate_side else d.baseline_index
+            for d in result_changes
         }
         moved = {
             m.candidate_index if candidate_side else m.baseline_index for m in reordered
@@ -277,6 +293,9 @@ def diff_cassettes(
                 labels.append("Reordered")
             if index in changed:
                 labels.append("Args changed")
+            if index in result_changed:
+                labels.append("Result changed")
+                failed = policy.fail_on_result_change
             if (
                 candidate_side
                 and loop_keys
@@ -300,12 +319,14 @@ def diff_cassettes(
         passed=not failures,
         summary=(
             f"{len(added)} added, {len(removed)} removed, {len(reordered)} reordered, "
-            f"{len(changes)} argument changes, {len(loops)} loops, {len(failures)} failures"
+            f"{len(changes)} argument changes, {len(result_changes)} result changes, "
+            f"{len(loops)} loops, {len(failures)} failures"
         ),
         added_calls=added,
         removed_calls=removed,
         reordered_calls=reordered,
         arg_diffs=changes,
+        result_diffs=result_changes,
         loops_detected=loops,
         cost_delta_pct=cost,
         latency_delta_pct=latency,

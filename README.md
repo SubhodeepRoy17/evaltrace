@@ -220,6 +220,8 @@ evaltrace doctor clean.json
 
 `redact` prints JSON by default. Choose **either** `--output` for a copy **or** `--in-place` to replace the source. `doctor` and `redact` read the current directory’s policy when present. Only `redact` accepts a policy override here. Review the result before sharing it, even when `doctor` passes.
 
+The phone scanner recognizes formatted numbers such as `415-555-0100` and `+14155550100`. Bare ten-digit strings can be IDs or timestamps, so use a `phone` or `phone_number` field for unformatted numbers, or configure a custom pattern.
+
 ### Inject a replay fault
 
 Use the Quickstart’s `agent.py` and recorded baseline. The following command simulates a timeout on every matched `process` call without running the tool or changing the cassette.
@@ -287,12 +289,14 @@ evaltrace diff "$base" "$next" --format json --output report.json
 
 ```text
 Evaltrace | PASS
-0 added, 0 removed, 0 reordered, 1 argument changes, 0 loops, 0 failures
+0 added, 0 removed, 0 reordered, 1 argument changes, 0 result changes, 0 loops, 0 failures
 Cost +10.00%  |  Latency -10.00%
 
 Argument diffs
   - find_room #1 /city  "Lisbon" -> "Porto"
 ```
+
+**Check tool results.** EvalTrace compares each matched call’s result, including nested objects and arrays. JSON reports list changes in `result_diffs` with paths relative to the result. An empty path means the whole result changed. Result changes are advisory by default. Set `fail_on_result_change: true` in `evaltrace.yaml` to make them fail CI.
 
 **Watch a pair locally.** Changes to either cassette or the policy refresh the report. Watch mode requires terminal output on stdout. Press Ctrl+C to stop. Use a one-shot comparison for a CI exit code.
 
@@ -518,7 +522,7 @@ Open `report.html` in a browser. The self-contained file works offline. For the 
 | Call #1 | `find_room` · 100.00 ms | `find_room` · 90.00 ms |
 | Expanded `/city` argument | `"Lisbon"` | `"Porto"` |
 
-Expand individual argument changes to inspect the JSON values. Failed reports highlight policy violations and affected calls.
+Expand individual argument and result changes to inspect the JSON values. Failed reports highlight policy violations and affected calls.
 
 </details>
 
@@ -551,6 +555,7 @@ Run `evaltrace init` in a new project to create `evaltrace.yaml`. It preserves e
 ```yaml
 fail_on_new_tool: true
 fail_on_missing_tool: true
+fail_on_result_change: false
 max_cost_increase_pct: 20.0
 max_loops: 2
 ignore_fields: []
@@ -598,6 +603,7 @@ Handle timeouts with `TimeoutError`, rate limits with `evaltrace.RateLimitError`
 | --- | --- |
 | `fail_on_new_tool` | A tool name appears for the first time and this check is enabled. |
 | `fail_on_missing_tool` | A baseline tool name disappears entirely and this check is enabled. |
+| `fail_on_result_change` | A matched tool call returns a different JSON value and this check is enabled. |
 | `max_cost_increase_pct` | Total cost grows by more than the limit. Any positive cost above a zero baseline fails. |
 | `max_loops` | The same tool and arguments occur more than this many times, even with intervening calls. The default allows two and fails on the third. |
 
@@ -683,9 +689,9 @@ Generated with `--format markdown` from the [baseline](examples/cassettes/baseli
 
 > ## Evaltrace — PASS
 >
-> | Added | Removed | Reordered | Argument diffs | Loops | Cost | Latency |
-> | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-> | 0 | 0 | 0 | 1 | 0 | +10.00% | -10.00% |
+> | Added | Removed | Reordered | Argument diffs | Result diffs | Loops | Cost | Latency |
+> | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+> | 0 | 0 | 0 | 1 | 0 | 0 | +10.00% | -10.00% |
 >
 > <details><summary>Argument diffs (1)</summary>
 >

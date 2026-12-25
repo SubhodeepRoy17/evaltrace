@@ -6,7 +6,7 @@ from html import escape
 from itertools import zip_longest
 from math import isfinite
 
-from .diff import ArgDiff, DiffReport, TimelineCall, normalized_events
+from .diff import JsonDiff, DiffReport, TimelineCall, normalized_events
 from .policy import Policy
 from .privacy import sanitize
 from .schema import Cassette, ToolCallEvent
@@ -17,9 +17,9 @@ def _percent(delta: float | None) -> str:
     return "from zero" if delta is None else f"{delta:+.2f}%"
 
 
-def _sections(report: DiffReport) -> dict[str, list[str]]:
-    arguments = []
-    for diff in report.arg_diffs:
+def _change_rows(changes: list[JsonDiff]) -> list[str]:
+    rows = []
+    for diff in changes:
         before = (
             "<missing>"
             if diff.change == "added"
@@ -30,9 +30,13 @@ def _sections(report: DiffReport) -> dict[str, list[str]]:
             if diff.change == "removed"
             else json.dumps(diff.after, sort_keys=True)
         )
-        arguments.append(
-            f"{diff.tool_name} #{diff.candidate_index + 1} {diff.path}  {before} -> {after}"
+        rows.append(
+            f"{diff.tool_name} #{diff.candidate_index + 1} {diff.path or '<root>'}  {before} -> {after}"
         )
+    return rows
+
+
+def _sections(report: DiffReport) -> dict[str, list[str]]:
     return {
         "Failures": report.failures,
         "Added calls": [e.tool_name for e in report.added_calls],
@@ -41,7 +45,8 @@ def _sections(report: DiffReport) -> dict[str, list[str]]:
             f"{e.tool_name}  #{e.baseline_index + 1} -> #{e.candidate_index + 1}"
             for e in report.reordered_calls
         ],
-        "Argument diffs": arguments,
+        "Argument diffs": _change_rows(report.arg_diffs),
+        "Result diffs": _change_rows(report.result_diffs),
         "Loops": [
             f"{loop.count}x {loop.tool_name} {json.dumps(loop.args, sort_keys=True)}"
             for loop in report.loops_detected
@@ -70,10 +75,10 @@ def format_github_markdown(report: DiffReport) -> str:
     lines = [
         "## Evaltrace — " + ("PASS" if report.passed else "FAIL"),
         "",
-        "| Added | Removed | Reordered | Argument diffs | Loops | Cost | Latency |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Added | Removed | Reordered | Argument diffs | Result diffs | Loops | Cost | Latency |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         f"| {len(report.added_calls)} | {len(report.removed_calls)} | {len(report.reordered_calls)} "
-        f"| {len(report.arg_diffs)} | {len(report.loops_detected)} "
+        f"| {len(report.arg_diffs)} | {len(report.result_diffs)} | {len(report.loops_detected)} "
         f"| {_percent(report.cost_delta_pct)} | {_percent(report.latency_delta_pct)} |",
     ]
     for title, rows in _sections(report).items():
@@ -145,7 +150,7 @@ def _cell(call: TimelineCall | None, number: int) -> str:
     )
 
 
-def _argument_html(diff: ArgDiff) -> str:
+def _change_html(diff: JsonDiff) -> str:
     def value(data: object, missing: bool) -> str:
         if missing:
             return "<em>Missing</em>"
@@ -155,7 +160,7 @@ def _argument_html(diff: ArgDiff) -> str:
 
     return f"""<details>
 <summary><code>{escape(diff.tool_name)}</code> · #{diff.baseline_index + 1} → #{diff.candidate_index + 1}
- · {escape(diff.path)} <small>{diff.change}</small></summary>
+ · {escape(diff.path or "<root>")} <small>{diff.change}</small></summary>
 <div class="pair">
 <div><b>Baseline</b><pre>{value(diff.before, diff.change == "added")}</pre></div>
 <div><b>Candidate</b><pre>{value(diff.after, diff.change == "removed")}</pre></div>
@@ -163,7 +168,7 @@ def _argument_html(diff: ArgDiff) -> str:
 
 
 def format_html(report: DiffReport) -> str:
-    """Render an offline report with native expandable argument changes."""
+    """Render an offline report with native expandable argument and result changes."""
     report = report.for_display()
     status = "PASS" if report.passed else "FAIL"
     badge = "badge" if report.passed else "badge failure"
@@ -178,7 +183,8 @@ def format_html(report: DiffReport) -> str:
         f"<tr>{_cell(left, number)}{_cell(right, number)}</tr>"
         for number, (left, right) in enumerate(zip_longest(old, new), 1)
     )
-    arguments = "".join(map(_argument_html, report.arg_diffs))
+    arguments = "".join(map(_change_html, report.arg_diffs))
+    results = "".join(map(_change_html, report.result_diffs))
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -196,6 +202,8 @@ def format_html(report: DiffReport) -> str:
 <tbody>{rows or '<tr><td colspan="2">No tool calls recorded.</td></tr>'}</tbody></table>
 <h2>Argument diffs · {len(report.arg_diffs)}</h2>
 {arguments or "<p>No argument changes.</p>"}
+<h2>Result diffs · {len(report.result_diffs)}</h2>
+{results or "<p>No result changes.</p>"}
 </main></body></html>"""
 
 

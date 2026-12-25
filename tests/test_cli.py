@@ -815,3 +815,102 @@ def test_invalid_cassette_input_is_not_echoed(baseline: str, tmp_path: Path) -> 
     bad.write_text('{"events": "sk-invalidInput"}')
     result = runner.invoke(app, ["diff", baseline, str(bad)])
     assert result.exit_code == 2 and "sk-invalidInput" not in result.output
+
+
+def test_doctor_and_redact_preserve_numeric_data(baseline: str) -> None:
+    cassette = load_json(baseline)
+    event = cassette.events[0]
+    event.id = "1234567890"
+    event.args = {
+        "timestamp": "1700000000",
+        "created_ms": "1700000000123",
+        "id": "12345678901",
+        "uuid": "12345678-1234-4321-8123-123456789012",
+        "date": "2025-01-23",
+        "iso": "2025-01-23T12:34:56.1234567890Z",
+        "metrics": [
+            1700000000,
+            1700000000123,
+            123.4567890,
+            "123.4567890",
+            "123456.7890",
+            "0.1234567890",
+            "+1.1234567890",
+            "123.456 7890",
+        ],
+    }
+    event.result = "epoch=1700000000, elapsed=1700000000.0123, id=9876543210"
+    save_json(cassette, baseline)
+    checked = runner.invoke(app, ["doctor", baseline, "--quiet"])
+    assert checked.exit_code == 0 and checked.output == ""
+    redacted = runner.invoke(app, ["redact", baseline])
+    assert redacted.exit_code == 0
+    assert json.loads(redacted.output) == cassette.model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    "phone",
+    [
+        "415-555-0100",
+        "415.555.0100",
+        "415 555 0100",
+        "(415)555-0100",
+        "+14155550100",
+        "+1 (415) 555-0100",
+    ],
+)
+def test_doctor_and_redact_keep_formatted_phone_and_secret_detection(
+    baseline: str, phone: str
+) -> None:
+    cassette = load_json(baseline)
+    cassette.events[0].result = {"contact": f"Call {phone}", "key": "sk-testKey123"}
+    save_json(cassette, baseline)
+    checked = runner.invoke(app, ["doctor", baseline])
+    assert checked.exit_code == 1 and "potential PII (phone)" in checked.output
+    assert "unredacted secret" in checked.output
+    redacted = runner.invoke(app, ["redact", baseline])
+    assert redacted.exit_code == 0
+    assert json.loads(redacted.output)["events"][0]["result"] == {
+        "contact": "Call [REDACTED]",
+        "key": "[REDACTED]",
+    }
+
+
+def test_phone_field_disambiguates_numeric_string(baseline: str) -> None:
+    cassette = load_json(baseline)
+    cassette.events[0].args = {"phone": "4155550100", "id": "4155550100"}
+    save_json(cassette, baseline)
+    checked = runner.invoke(app, ["doctor", baseline])
+    assert checked.exit_code == 0 and checked.output.count("potential PII (phone)") == 1
+    redacted = runner.invoke(app, ["redact", baseline])
+    assert json.loads(redacted.output)["events"][0]["args"] == {
+        "phone": "[REDACTED]",
+        "id": "4155550100",
+    }
+
+
+@pytest.mark.parametrize("fmt", ["terminal", "markdown", "html", "json"])
+def test_diff_surfaces_and_optionally_gates_result_changes(
+    baseline: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fmt: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    cassette = load_json(baseline)
+    event = cassette.events[0]
+    event.result = {"status": "pending", "password": "oldPrivate"}
+    save_json(cassette, baseline)
+    event.result = {"status": "ready", "password": "newPrivate"}
+    save_json(cassette, "new.json")
+    args = ["diff", baseline, "new.json", "--format", fmt]
+    default = runner.invoke(app, args)
+    assert default.exit_code == 0
+    Path("evaltrace.yaml").write_text("fail_on_result_change: true\n")
+    gated = runner.invoke(app, args)
+    assert gated.exit_code == 1
+    for output in (default.output, gated.output):
+        assert "pending" in output and "ready" in output and "/status" in output
+        assert "[REDACTED]" in output and "Private" not in output
+        if fmt == "json":
+            data = json.loads(output)
+            assert len(data["result_diffs"]) == 2 and data["arg_diffs"] == []
+        else:
+            assert "Result diffs" in output
