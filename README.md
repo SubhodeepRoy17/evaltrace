@@ -16,11 +16,11 @@
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-0891B2?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
 [![License MIT](https://img.shields.io/badge/License-MIT-E95420?style=flat-square)](LICENSE)
-[![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-772953?style=flat-square)](#mcp-proxy)
-[![Pytest](https://img.shields.io/badge/Pytest-Plugin-0A83CD?style=flat-square&logo=pytest&logoColor=white)](#pytest-plugin)
+[![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-772953?style=flat-square)](#zero-code-mcp-proxy)
+[![Pytest](https://img.shields.io/badge/Pytest-Plugin-0A83CD?style=flat-square&logo=pytest&logoColor=white)](#pytest-native-mode)
 [![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-16805D?style=flat-square&logo=github&logoColor=white)](CONTRIBUTING.md)
 
-**[Quickstart](#quickstart) · [Features](#key-capabilities) · [Batch CI](#batch-ci) · [MCP Proxy](#mcp-proxy) · [Pytest Plugin](#pytest-plugin) · [Policy](#policy) · [Contributing](#contributing)**
+**[Quickstart](#quickstart) · [Terminal Commands](#terminal-command-reference) · [Features](#features) · [MCP Proxy](#zero-code-mcp-proxy) · [Pytest](#pytest-native-mode) · [CI/CD](#cicd) · [Contributing](#contributing)**
 
 ![EvalTrace flags an invented coupon_code and three identical find_room calls, then exits with code 1](https://raw.githubusercontent.com/SubhodeepRoy17/evaltrace/main/docs/evaltrace-diff.gif)
 
@@ -28,7 +28,7 @@
 
 ## Quickstart
 
-An agent can return the right answer after calling a tool three times. EvalTrace records the calls so you can reproduce the run offline and catch the extra work in CI. Try it without an API key.
+A booking agent returned the right room. It also invented a coupon and called the same tool three times. **Can your tests catch both changes?** Compare two recorded runs in seconds, without an API key.
 
 ### Install from source
 
@@ -42,7 +42,28 @@ source .venv/bin/activate
 python -m pip install -e '.[dev]'
 ```
 
-Run `evaltrace` for the command menu or `evaltrace --no-banner --help` for compact help.
+### Catch a regression
+
+Run this from the repository root. The final command prints the exit code of the comparison.
+
+```bash
+evaltrace diff examples/cassettes/baseline.json examples/cassettes/regression.json
+echo "$?"
+```
+
+The report highlights two changes.
+
+```text
+Failures
+  - Loop: find_room called 3 times with identical arguments (limit 2)
+```
+
+```text
+Argument diffs
+  - find_room #1 /coupon_code  <missing> -> "FREE100"
+```
+
+**Exit 1** comes from the third identical call. The default [policy](#policy) reports argument changes without failing on them alone. Swap in `examples/cassettes/candidate.json` for a passing comparison.
 
 ### Record once, replay offline
 
@@ -72,29 +93,84 @@ Looking up rooms in Lisbon
 
 Only one lookup runs. Use `@trace` on sync or async functions with JSON-compatible inputs and outputs. Wrap each external call you want to skip, including model requests.
 
-### Cassette Doctor
+## Terminal Command Reference
+
+Run these Bash examples from the repository root after [installation](#install-from-source). Use `evaltrace --no-banner --help` for compact help and `evaltrace diff --help` for command-specific options.
+
+### CI cheat sheet
+
+Prefix each subcommand with `evaltrace`. Invalid CLI arguments generally exit with code `2`.
+
+| Command | Purpose | CI Exit Code |
+| --- | --- | --- |
+| `evaltrace` · `version` | Show help or the installed version | `0` |
+| `init` | Create a starter policy | `0` created · `1` exists or cannot write |
+| `doctor` | Validate schema and scan for leaks | `0` clean or PII warning · `1` secret or validation/read error |
+| `redact` | Mask credentials and personal data | `0` success · `2` error |
+| `inspect` · `stats` | Inspect calls or summarize usage | `0` success · `2` error |
+| `merge` | Combine recordings in order | `0` success · `2` error |
+| `diff` | Compare a baseline and candidate | `0` pass · `1` policy failure · `2` error |
+| `diff --watch` | Refresh a terminal report on save | `0` on Ctrl+C · `2` startup error |
+| `run` | Compare directories by filename | `0` pass · `1` failure or missing pair · `2` error |
+| `proxy` | Forward, record, or replay MCP calls | Server exit status · `2` proxy setup error |
+| `import` · `export` | Convert JSONL or generate Mermaid | `0` success · `2` error |
+| `pytest --evaltrace-mode=…` | Apply a cassette to a test | pytest exit status |
+
+### Setup & Health Check
+
+Install from a local checkout in an active virtual environment. The package registers the pytest plugin automatically. The `dev` extra installs pytest.
 
 ```bash
-evaltrace doctor cassettes/booking.json
+python -m pip install -e '.[dev]'
+evaltrace
+evaltrace version
+evaltrace --help
+evaltrace --no-banner --help
 ```
 
-`doctor` validates one cassette and scans nested data for credentials and personal information. Your timing will vary. Here’s the output for the checked-in baseline.
+Run `init` in a fresh directory. The repository already includes [evaltrace.yaml](evaltrace.yaml), and `init` refuses to overwrite it.
 
-```console
-$ evaltrace doctor examples/cassettes/baseline.json
-Events: 1
-Unique tools: 1
-Total cost: $0.010000
-Total latency: 100.00 ms
-No potential secrets or PII detected.
+```bash
+(cd "$(mktemp -d)" && evaltrace init)
 ```
 
-A schema error, unreadable file, invalid policy, or suspected secret exits **1**. Potential personal information alone triggers a warning. Review cassettes before sharing them, even when the scan passes.
+```bash
+evaltrace doctor examples/cassettes/baseline.json
+evaltrace redact examples/cassettes/baseline.json
+evaltrace redact examples/cassettes/baseline.json --policy evaltrace.yaml --output clean.json
+evaltrace redact clean.json --in-place
+evaltrace doctor clean.json
+```
 
-### Compare the sample runs
+`redact` prints JSON by default. Choose **either** `--output` for a copy **or** `--in-place` to replace the source. `doctor` and `redact` read the current directory’s policy when present. Only `redact` accepts a policy override here. Review the result before sharing it, even when `doctor` passes.
 
-```console
-$ evaltrace diff examples/cassettes/baseline.json examples/cassettes/candidate.json
+### Inspecting & Analyzing Traces
+
+```bash
+evaltrace inspect examples/cassettes/regression.json
+evaltrace inspect examples/cassettes/regression.json --full
+evaltrace stats examples/cassettes/baseline.json
+evaltrace stats examples/cassettes/
+evaltrace merge examples/cassettes/baseline.json examples/cassettes/candidate.json --output merged.json
+```
+
+- **Inspect** shows a timeline with bars scaled to the slowest call. `--full` expands masked previews. A dash means per-call usage is unavailable.
+- **Stats** ranks up to ten tools by call count, averages latency across calls, and shows loop hotspots per cassette.
+- **Merge** takes two or more files, preserves input order, renumbers calls, and sums tokens, cost, and call latency. Overlapping calls each count in full.
+
+### Diffing & Regression Gates
+
+```bash
+base=examples/cassettes/baseline.json
+next=examples/cassettes/candidate.json
+
+evaltrace diff "$base" "$next" --policy evaltrace.yaml --format terminal
+evaltrace diff "$base" "$next" --format markdown --output report.md
+evaltrace diff "$base" "$next" --format html --output report.html
+evaltrace diff "$base" "$next" --format json --output report.json
+```
+
+```text
 Evaltrace | PASS
 0 added, 0 removed, 0 reordered, 1 argument changes, 0 loops, 0 failures
 Cost +10.00%  |  Latency -10.00%
@@ -103,36 +179,80 @@ Argument diffs
   - find_room #1 /city  "Lisbon" -> "Porto"
 ```
 
-**Why did this pass?** The city changed and cost rose 10%. The default policy reports argument changes and allows cost increases up to 20%. Strict replay would reject the changed city.
-
-To reproduce the failure in the demo, run the same command with `examples/cassettes/regression.json` as the candidate. The invented coupon appears in the argument diff. The third identical lookup triggers exit **1**.
-
-### Inspect, watch, and redact
+**Watch a pair locally.** Changes to either cassette or the policy refresh the report. Watch mode requires terminal output on stdout. Press Ctrl+C to stop. Use a one-shot comparison for a CI exit code.
 
 ```bash
-evaltrace inspect examples/cassettes/regression.json
-evaltrace inspect examples/cassettes/regression.json --full
-evaltrace diff --watch examples/cassettes/baseline.json examples/cassettes/candidate.json
-evaltrace redact examples/cassettes/candidate.json --output clean.json
-evaltrace doctor clean.json
+evaltrace diff --watch examples/cassettes/baseline.json examples/cassettes/candidate.json --policy evaltrace.yaml
 ```
 
-- **Inspect** scales latency bars to the slowest call and marks loops. Use `--full` to expand masked previews. The header shows run totals. A dash means the tool result lacks per-call usage data.
-- **Watch** refreshes the terminal report when either file or the policy changes. Press Ctrl+C to stop.
-- **Redact** prints scrubbed JSON by default. Use `--output` for a copy or `--in-place` to replace the source. Review the result before sharing it, as patterns can miss sensitive data.
-
-All three commands read `evaltrace.yaml` when present. Watch and redact also accept `--policy path/to/policy.yaml`.
-
-### Import, export, and merge traces
+**Gate a batch.** Match each scenario by filename and write reports outside the input directories.
 
 ```bash
-evaltrace export examples/cassettes/baseline.json --format jsonl --output calls.jsonl
+mkdir -p suite/baseline suite/candidate
+cp examples/cassettes/baseline.json suite/baseline/booking.json
+cp examples/cassettes/candidate.json suite/candidate/booking.json
+
+evaltrace run suite/baseline suite/candidate --policy evaltrace.yaml
+evaltrace run suite/baseline suite/candidate --format json --output suite.json
+```
+
+Both `diff` and `run` support `--format terminal` (default), `markdown`, `html`, and `json`. Omit `--output` to print to stdout. Reports are written even on policy failure. The suite compares top-level `.json` files and calculates the cost delta across matched pairs. Two empty directories are an input error.
+
+### Zero-Code MCP Proxy
+
+For an MCP client that starts its stdio server with `python server.py`, use the first command to record a session. End the session, then switch to the second command for replay. Replace `python server.py` with your server’s launch command.
+
+```bash
+evaltrace proxy --record cassettes/mcp.json -- python server.py
+evaltrace proxy --replay cassettes/mcp.json -- python server.py
+evaltrace proxy -- python server.py
+```
+
+Keep the `--` separator. All three modes launch the server. Replay answers `tools/call` locally in order and returns a JSON-RPC error on mismatch. Initialization, discovery, and notifications still reach the server. The last command forwards everything.
+
+<details>
+<summary>Try record and replay with the included mock server</summary>
+
+The mock responds to a pair of requests in reverse order. The second call deliberately exercises the error path.
+
+```bash
+mkdir -p cassettes
+cat > cassettes/requests.jsonl <<'JSONL'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"missing","arguments":{}}}
+JSONL
+evaltrace proxy --record cassettes/mcp.json -- python tests/mock_mcp_server.py cassettes/live.log < cassettes/requests.jsonl
+evaltrace proxy --replay cassettes/mcp.json -- python tests/mock_mcp_server.py cassettes/replay.log < cassettes/requests.jsonl
+test ! -s cassettes/replay.log
+```
+
+</details>
+
+### Import / Export
+
+```bash
+evaltrace export examples/cassettes/regression.json --format jsonl --output calls.jsonl
 evaltrace import calls.jsonl --output restored.json
-evaltrace merge restored.json examples/cassettes/candidate.json --output merged.json
-evaltrace export merged.json --format mermaid
+evaltrace export restored.json --format mermaid --output trace.mmd
+evaltrace export restored.json --format mermaid
 ```
 
-Both export formats print to stdout when you omit `--output`. Paste the Mermaid output into a `mermaid` code fence in a PR to show tool names, status, and latency.
+`import` requires `--output`. Both export formats print to stdout when you omit it. Paste the last command’s output into a Mermaid code fence to show the three lookups in a PR.
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Tool1 as find_room
+    Agent->>Tool1: call
+    Tool1-->>Agent: ok (100.00 ms)
+    Agent->>Tool1: call
+    Tool1-->>Agent: ok (100.00 ms)
+    Agent->>Tool1: call
+    Tool1-->>Agent: ok (100.00 ms)
+```
+
+<details>
+<summary>JSONL fields and defaults</summary>
 
 JSONL accepts one tool call per line. For example, this is a complete input line.
 
@@ -142,20 +262,53 @@ JSONL accepts one tool call per line. For example, this is a complete input line
 
 Both `latency` and `latency_ms` use milliseconds. Missing IDs are numbered from 1. Missing timestamps default to the run timestamp or the Unix epoch. EvalTrace stores run metadata under `_evaltrace` on the first line, including for an empty trace. JSONL preserves raw payloads, so run `evaltrace redact` before sharing sensitive logs.
 
-Merge follows file order, renumbers calls, and sums tokens, cost, and call latency. Overlapping calls each contribute their full latency.
+</details>
 
-## Key Capabilities
+### Pytest Native Mode
 
-| Capability | What you can do |
+The installed plugin activates for tests requesting `evaltrace_cassette`. Create this example in a checkout where `tests/test_booking.py` is unused.
+
+```bash
+cat > tests/test_booking.py <<'PY'
+from evaltrace.recorder import trace
+
+
+@trace
+def lookup(city: str) -> str:
+    return f"{city}/B12"
+
+
+def test_booking(evaltrace_cassette):
+    assert lookup("Lisbon") == "Lisbon/B12"
+PY
+
+pytest tests/test_booking.py --evaltrace-mode=record
+pytest tests/test_booking.py --evaltrace-mode=replay
+pytest tests/test_booking.py --evaltrace-mode=off
+```
+
+The fixture yields a `Path`. Recording replaces `tests/cassettes/test_booking.json`. Replay is strict and fails if the cassette is missing. Use unique test names across modules because they share the same cassette directory. The default `--evaltrace-mode=off` runs tools normally. Tests that omit the fixture are unaffected.
+
+### Shell Autocomplete
+
+Preview the completion script for the detected shell, then install it and restart your shell.
+
+```bash
+evaltrace --show-completion
+evaltrace --install-completion
+```
+
+## Features
+
+| When you need to… | Use |
 | --- | --- |
-| [Zero-Code Recorder](#mcp-proxy) | Capture an existing MCP server session by changing its launch command. |
-| [Deterministic Replay](#replay-and-reports) | Replay saved results and errors in strict or fuzzy mode without running traced tools. |
-| [Regression Firewall](#policy) | Fail a check on new or missing tools, repeated calls, or cost growth. |
-| [MCP Stdio Proxy](#mcp-proxy) | Replay `tools/call` locally while forwarding setup, discovery, and notifications. |
-| [HTML/Markdown/JSON Reports](#batch-ci) | Inspect an offline timeline, post a PR summary, or feed a dashboard. |
-| [Native Pytest Plugin](#pytest-plugin) | Record and replay a cassette per test with one fixture. |
-| [Cassette Doctor](#cassette-doctor) | Validate JSON and find possible secrets without printing their values. |
-| [Batch Suite Runner](#batch-ci) | Compare directories by filename and catch missing scenarios. |
+| Reproduce tool responses and exceptions offline | [Strict or fuzzy replay](#replay-and-reports) for sync and async tools |
+| Capture a stdio server without changing its code | [MCP proxy](#zero-code-mcp-proxy) |
+| Catch loops, tool changes, or cost increases | [Policy checks](#policy) on one pair or a batch |
+| Investigate a slow or repetitive run | [Timeline and usage statistics](#inspecting--analyzing-traces) |
+| Check a recording before sharing it | [Doctor and redaction](#setup--health-check) |
+| Share results with reviewers | [HTML, Markdown, JSON](#diffing--regression-gates) or [Mermaid](#import--export) |
+| Turn a regression into a repeatable test | [Pytest fixture](#pytest-native-mode) |
 
 <details>
 <summary>How the pieces fit together</summary>
@@ -240,163 +393,9 @@ print(format_terminal(report))
 
 </details>
 
-## Batch CI
-
-### Compare a suite
-
-Give each scenario the same filename in both directories. Try a passing suite with the sample booking files.
-
-```bash
-mkdir -p suite/baseline suite/candidate
-cp examples/cassettes/baseline.json suite/baseline/booking.json
-cp examples/cassettes/candidate.json suite/candidate/booking.json
-
-evaltrace run suite/baseline suite/candidate --policy evaltrace.yaml
-evaltrace run suite/baseline suite/candidate --format json --output suite.json
-```
-
-```text
-EvalTrace suite | PASS
-
-Total  Passed  Failed  Missing  Cost delta
------  ------  ------  -------  ----------
-1      1       0       0        +10.00%
-```
-
-`run` pairs top-level `.json` files by exact filename. Each name counts once. The cost delta compares summed costs across matched pairs, including failures. Keep JSON reports outside both directories.
-
-| Exit | `diff` and `run` |
-| --- | --- |
-| `0` | All comparisons passed. |
-| `1` | A policy failed or a suite file was missing on either side. |
-| `2` | Invalid input, two empty directories, or a report write error. |
-
-Both commands accept `--format terminal` (default), `markdown`, `html`, or `json`. With `--output PATH`, the CLI saves the report even on a policy failure. Otherwise it prints to stdout.
-
-<details>
-<summary>JSON for dashboards</summary>
-
-```bash
-evaltrace diff examples/cassettes/baseline.json examples/cassettes/candidate.json --format json
-```
-
-`diff` emits a single comparison. Suite JSON contains a `passed` boolean, a `summary` with counts and costs, and filename-sorted `results`. Each result has a `report` or identifies the `missing_side`. A percentage change from zero to a positive cost is `null`, as is the suite delta when no pairs exist.
-
-</details>
-
-### Find expensive or repetitive tools
-
-```console
-$ evaltrace stats examples/cassettes/
-Cassettes: 3
-Tool calls: 5
-Average latency: 98.00 ms
-Total tokens: 0
-Total cost: $0.031000
-
-Top tools
-  5x find_room
-
-Loop hotspots
-  3x find_room  (regression.json)
-```
-
-Use `evaltrace stats examples/cassettes/regression.json` to inspect one run. The command ranks up to ten tools, averages latency across calls, and sums recorded usage. Loop counts reset for each file and respect the project's `max_loops` and `ignore_fields`.
-
-### GitHub Actions · batch check
-
-After checkout, installation, and candidate generation, add this step to your job. The input directories must already exist. The shell propagates the policy exit code.
-
-```yaml
-- name: Compare agent scenarios
-  run: evaltrace run suite/baseline suite/candidate --policy evaltrace.yaml --format markdown >> "$GITHUB_STEP_SUMMARY"
-```
-
-### GitHub Actions · single-pair PR comments
-
-Save as `.github/workflows/evaltrace.yml`. This workflow compares the checked-in examples. For your agent, point `baseline` at a reviewed recording and generate `candidate` in a preceding step. The action compares existing files.
-
-```yaml
-name: EvalTrace
-on: [pull_request]
-
-permissions:
-  contents: read
-  pull-requests: write
-
-jobs:
-  compare:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: SubhodeepRoy17/evaltrace@f818a31fa092bcbda48d506437a64f5836f12bcd
-        id: evaltrace
-        with:
-          baseline: examples/cassettes/baseline.json
-          candidate: examples/cassettes/candidate.json
-          policy: evaltrace.yaml
-          github_token: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.token || '' }}
-```
-
-The [composite action](action.yml) writes Markdown to the job summary and exposes the report path as `steps.evaltrace.outputs.report`. With a writable `github_token` input or `GITHUB_TOKEN` environment variable, it creates or updates a PR comment before enforcing the policy. The snippet skips comments on fork PRs. Make the `compare` check required to block merges on failure.
-
-<details>
-<summary>Example PR comment · sample booking run</summary>
-
-Generated with `--format markdown` from the [baseline](examples/cassettes/baseline.json) and [candidate](examples/cassettes/candidate.json).
-
-> ## Evaltrace — PASS
->
-> | Added | Removed | Reordered | Argument diffs | Loops | Cost | Latency |
-> | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-> | 0 | 0 | 0 | 1 | 0 | +10.00% | -10.00% |
->
-> <details><summary>Argument diffs (1)</summary>
->
-> ```text
-> find_room #1 /city  "Lisbon" -> "Porto"
-> ```
->
-> </details>
-
-</details>
-
-## MCP Proxy
-
-For a stdio server normally launched as `python server.py`, set your MCP client's server command to the first line. End the recording session, then switch to the second line.
-
-```bash
-evaltrace proxy --record cassettes/mcp.json -- python server.py
-evaltrace proxy --replay cassettes/mcp.json -- python server.py
-```
-
-Keep the `--` before the server command. Both modes launch the server and forward initialization, tool discovery, and notifications. Replay answers `tools/call` locally in recorded order. A mismatch returns a JSON-RPC error without forwarding the request. Omit both flags for plain forwarding.
-
-## Pytest Plugin
-
-The installed package registers a pytest plugin automatically. Save this as `tests/test_booking.py`.
-
-```python
-from evaltrace.recorder import trace
-
-@trace
-def lookup(city: str) -> str:
-    return f"{city}/B12"
-
-def test_booking(evaltrace_cassette):
-    assert lookup("Lisbon") == "Lisbon/B12"
-```
-
-```bash
-pytest tests/test_booking.py --evaltrace-mode=record
-pytest tests/test_booking.py --evaltrace-mode=replay
-```
-
-The fixture yields a `Path`. Recording replaces `tests/cassettes/test_booking.json`. Replay is strict and fails if the cassette is missing. Use unique test names across modules because they share the same cassette directory. The default `--evaltrace-mode=off` runs tools normally. Tests that omit the fixture are unaffected.
-
 ## Policy
 
-Run `evaltrace init` in a new project to create `evaltrace.yaml`. It preserves existing files. The CLI reads the policy from the current directory or uses the defaults below.
+Run `evaltrace init` in a new project to create `evaltrace.yaml`. It preserves existing files. Commands that use a policy read it from the current directory by default. The starter settings are shown below.
 
 ```yaml
 fail_on_new_tool: true
@@ -452,6 +451,66 @@ This comparison exits **1** because the sample cost rose 10%. Supply `total_cost
 
 </details>
 
+## CI/CD
+
+### GitHub Actions · batch check
+
+After checkout, installation, and candidate generation, add this step to your job. The input directories must already exist. The shell propagates the policy exit code.
+
+```yaml
+- name: Compare agent scenarios
+  run: evaltrace run suite/baseline suite/candidate --policy evaltrace.yaml --format markdown >> "$GITHUB_STEP_SUMMARY"
+```
+
+### GitHub Actions · single-pair PR comments
+
+Save as `.github/workflows/evaltrace.yml`. This workflow compares the checked-in examples. For your agent, point `baseline` at a reviewed recording and generate `candidate` in a preceding step. The action compares existing files.
+
+```yaml
+name: EvalTrace
+on: [pull_request]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: SubhodeepRoy17/evaltrace@35a3f719d1d301f7eb7339b25de0792117623335
+        id: evaltrace
+        with:
+          baseline: examples/cassettes/baseline.json
+          candidate: examples/cassettes/candidate.json
+          policy: evaltrace.yaml
+          github_token: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.token || '' }}
+```
+
+The [composite action](action.yml) writes Markdown to the job summary and exposes the report path as `steps.evaltrace.outputs.report`. With a writable `github_token` input or `GITHUB_TOKEN` environment variable, it creates or updates a PR comment before enforcing the policy. The snippet skips comments on fork PRs. Make the `compare` check required to block merges on failure.
+
+<details>
+<summary>Example PR comment · sample booking run</summary>
+
+Generated with `--format markdown` from the [baseline](examples/cassettes/baseline.json) and [candidate](examples/cassettes/candidate.json).
+
+> ## Evaltrace — PASS
+>
+> | Added | Removed | Reordered | Argument diffs | Loops | Cost | Latency |
+> | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+> | 0 | 0 | 0 | 1 | 0 | +10.00% | -10.00% |
+>
+> <details><summary>Argument diffs (1)</summary>
+>
+> ```text
+> find_room #1 /city  "Lisbon" -> "Porto"
+> ```
+>
+> </details>
+
+</details>
+
 ## Roadmap
 
 These ideas are open for discussion.
@@ -466,7 +525,6 @@ First contribution? A small reproduction or regression test is a great place to 
 - [CONTRIBUTING.md](CONTRIBUTING.md) · Set up Python or WSL, run `pytest`, and submit a focused pull request.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · Read the community standards and reporting process.
 - [SECURITY.md](SECURITY.md) · Report redaction bypasses and proxy vulnerabilities privately.
-
 
 ---
 
