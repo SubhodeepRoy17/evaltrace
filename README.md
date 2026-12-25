@@ -19,6 +19,8 @@
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-772953?style=flat-square)](#mcp-proxy)
 [![Pytest](https://img.shields.io/badge/Pytest-Plugin-0A83CD?style=flat-square&logo=pytest&logoColor=white)](#pytest-plugin)
 
+![EvalTrace flags an invented coupon_code and three identical find_room calls, then exits with code 1](docs/evaltrace-diff.gif)
+
 **[Quickstart](#quickstart) · [Why EvalTrace?](#why-evaltrace) · [MCP Proxy](#mcp-proxy) · [Pytest Plugin](#pytest-plugin) · [Policy](#policy) · [CI/CD](#cicd)**
 
 </div>
