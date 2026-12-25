@@ -2,10 +2,22 @@
 
 import re
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+
+
+class FaultRule(BaseModel):
+    """Inject an error on matching calls, indexed from zero per tool."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+
+    tool_name: str = Field(pattern=r"\S")
+    error_type: Literal["timeout", "rate_limit", "runtime_error"]
+    message: str = ""
+    probability: float = Field(default=1.0, ge=0, le=1)
+    on_call_index: int | None = Field(default=None, ge=0)
 
 
 class Policy(BaseModel):
@@ -17,6 +29,8 @@ class Policy(BaseModel):
     max_loops: int = Field(default=2, ge=0)
     ignore_fields: list[str] = Field(default_factory=list)
     custom_redaction_patterns: list[str] = Field(default_factory=list)
+    fault_rules: list[FaultRule] = Field(default_factory=list)
+    fault_seed: int = 0
 
     @field_validator("ignore_fields")
     @classmethod

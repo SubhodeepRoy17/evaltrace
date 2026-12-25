@@ -219,6 +219,14 @@ evaltrace replay --mode fuzzy cassettes/run.json agent.py
 
 Append `--` followed by any script arguments to each command. Recording replaces the specified cassette. Replay defaults to `--mode strict`. Both commands execute the script, including untraced code. Only decorated calls receive saved responses during replay.
 
+**Inject a replay fault.** With the updated source installation, use both flags together to override the configured rules for one run. Replace `process` with a recorded tool name. An uncaught fault exits 1.
+
+```bash
+evaltrace replay cassettes/run.json agent.py --fault-tool process --fault-type timeout
+```
+
+Choose `timeout`, `rate_limit`, or `runtime_error`. The quick flags affect every matched call to that tool. Use [fault rules](#replay-fault-rules) for a specific occurrence or probability.
+
 **Check and clean a cassette.** The following commands use the sample data in the EvalTrace checkout.
 
 ```bash
@@ -484,7 +492,7 @@ report = diff_cassettes(baseline, candidate, policy=load_policy("evaltrace.yaml"
 print(format_terminal(report))
 ```
 
-- `record(path, metadata=None, *, policy=None)` yields a `Cassette` and saves it on exit. `replay(path, mode="strict", *, volatile_keys=..., policy=None)` loads it for playback.
+- `record(path, metadata=None, *, policy=None)` yields a `Cassette` and saves it on exit. `replay(path, mode="strict", *, volatile_keys=..., policy=None, fault_rules=None, seed=None)` loads it for playback.
 - `load_json(path)` and `save_json(cassette, path)` read and write version `"1.0"` cassettes. The top-level fields are `version`, `metadata`, and `events`.
 - Metadata accepts `model`, `prompt_hash`, `timestamp`, `total_tokens`, and `total_cost_usd`. Supply usage and cost yourself. Both default to zero.
 - Each event has `id`, `tool_name`, `args`, `result`, `error`, `latency_ms`, `timestamp`, and optional `metadata`. Replay restores supported built-in exceptions and uses `RuntimeError` for unknown types.
@@ -503,7 +511,37 @@ max_cost_increase_pct: 20.0
 max_loops: 2
 ignore_fields: []
 custom_redaction_patterns: []
+fault_seed: 0
+fault_rules: []
 ```
+
+### Replay fault rules
+
+To test recovery from a temporary failure offline, add a rule to `evaltrace.yaml`. This rule gives the second matched call to `process` a 50% chance of timing out. The same seed, ordered rules, and matched call sequence reproduce the same decisions in CI.
+
+```yaml
+fault_seed: 42
+fault_rules:
+  - tool_name: process
+    error_type: timeout
+    message: "Deadline exceeded"
+    probability: 0.5
+    on_call_index: 1
+```
+
+Call indexes start at zero for each tool and follow replay order, including in fuzzy mode. Omit `on_call_index` to target every occurrence. Probability defaults to 1. The first triggered rule consumes the matching call and replaces its saved outcome without changing the file. A retry needs its own recorded call.
+
+In Python, pass dictionaries or `FaultRule` instances to replace the YAML rules. Pass `fault_rules=[]` to disable them. Each session resets its own random generator. The `seed` argument overrides `fault_seed`, which defaults to zero.
+
+```python
+from evaltrace import FaultRule, replay
+
+rule = FaultRule(tool_name="process", error_type="rate_limit", probability=0.25)
+with replay("cassettes/run.json", fault_rules=[rule], seed=42):
+    run_agent()  # Your agent calls its traced tools here.
+```
+
+Handle timeouts with `TimeoutError`, rate limits with `evaltrace.RateLimitError`, and runtime failures with `RuntimeError`. Catch `evaltrace.InjectedFault` to handle all simulated errors. Rules apply to Python replay, including the script CLI, SDK sessions, and pytest fixture. MCP proxy playback is separate.
 
 <details>
 <summary>Advanced evaltrace.yaml options and threshold behavior</summary>

@@ -36,7 +36,7 @@ from .policy import project_policy
 from .privacy import sanitize, scan
 from .project import initialize
 from .recorder import record
-from .replayer import CassetteMismatchError, replay
+from .replayer import CassetteMismatchError, InjectedFault, replay
 from .schema import load_json
 from .suite import collect_stats, compare_suite
 
@@ -112,18 +112,39 @@ class ReplayMode(str, Enum):
     fuzzy = "fuzzy"
 
 
+class FaultType(str, Enum):
+    timeout = "timeout"
+    rate_limit = "rate_limit"
+    runtime_error = "runtime_error"
+
+
 @app.command("replay")
 def replay_agent(
     cassette: Path = typer.Argument(..., dir_okay=False),
     script: Path = typer.Argument(..., exists=True, dir_okay=False),
     arguments: list[str] | None = typer.Argument(None),
     mode: ReplayMode = typer.Option(ReplayMode.strict, "--mode"),
+    fault_tool: str | None = typer.Option(
+        None,
+        "--fault-tool",
+        help="Override policy faults for this replay with one tool name.",
+    ),
+    fault_type: FaultType | None = typer.Option(
+        None, "--fault-type", help="Inject this error on every matching call."
+    ),
 ) -> None:
     """Run a Python script with saved @trace responses."""
+    if (fault_tool is None) != (fault_type is None):
+        raise typer.BadParameter("Use --fault-tool and --fault-type together.")
+    rules = None
+    if fault_tool is not None and fault_type is not None:
+        if not fault_tool.strip():
+            raise typer.BadParameter("--fault-tool cannot be blank.")
+        rules = [{"tool_name": fault_tool, "error_type": fault_type.value}]
     try:
-        with replay(cassette, mode=mode.value):
+        with replay(cassette, mode=mode.value, fault_rules=rules):
             run_script(script, arguments or [])
-    except CassetteMismatchError as exc:
+    except (CassetteMismatchError, InjectedFault) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     except (OSError, ValueError, yaml.YAMLError) as exc:

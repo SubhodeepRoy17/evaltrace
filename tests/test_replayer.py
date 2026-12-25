@@ -1,8 +1,13 @@
 import asyncio
 from pathlib import Path
+from random import getstate
 
 import pytest
+from pydantic import ValidationError
+from typer.testing import CliRunner
 
+from evaltrace import FaultRule, InjectedFault, RateLimitError
+from evaltrace.cli import app
 from evaltrace.recorder import record, trace
 from evaltrace.replayer import CassetteMismatchError, replay
 
@@ -171,3 +176,151 @@ def test_key_error_and_unknown_exception_text(tmp_path: Path) -> None:
         assert caught.value.args == ("missing",)
         with pytest.raises(RuntimeError, match="^BookingError: full$"):
             book("occupied")
+
+
+@pytest.mark.parametrize("mode", ["strict", "fuzzy"])
+def test_fault_index_counts_only_matched_tool_calls(tmp_path: Path, mode: str) -> None:
+    path = tmp_path / "trace.json"
+    live = []
+
+    @trace(name="service.read")
+    def read(value: int) -> int:
+        live.append(value)
+        return value
+
+    @trace
+    def other() -> bool:
+        return True
+
+    with record(path):
+        read(0)
+        other()
+        read(1)
+        read(2)
+    original = path.read_bytes()
+    rule = FaultRule(
+        tool_name="service.read",
+        error_type="timeout",
+        message="Deadline exceeded",
+        on_call_index=1,
+    )
+    with replay(path, mode=mode, fault_rules=[rule]):
+        with pytest.raises(CassetteMismatchError):
+            read(99)
+        assert read(0) == 0
+        assert other()
+        with pytest.raises(TimeoutError, match="^Deadline exceeded$"):
+            read(1)
+        assert read(2) == 2
+    assert live == [0, 1, 2]
+    assert path.read_bytes() == original
+
+
+def test_seeded_faults_reset_per_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "trace.json"
+
+    @trace
+    def fetch(i: int) -> int:
+        return i
+
+    with record(path):
+        for i in range(12):
+            fetch(i)
+
+    Path("evaltrace.yaml").write_text(
+        "fault_seed: 42\nfault_rules:\n"
+        "  - tool_name: fetch\n    error_type: rate_limit\n    probability: 0.5\n"
+    )
+
+    def failures(seed: int | None = None) -> list[int]:
+        triggered = []
+        with replay(path, seed=seed):
+            for i in range(12):
+                try:
+                    assert fetch(i) == i
+                except RateLimitError as exc:
+                    assert isinstance(exc, InjectedFault)
+                    assert (
+                        str(exc)
+                        == f"Injected rate_limit for tool 'fetch' at call index {i}"
+                    )
+                    triggered.append(i)
+        return triggered
+
+    before = getstate()
+    assert failures() == failures(42) == failures() == [1, 2, 3, 7, 8, 9, 10]
+    assert failures(0) != failures(42)
+    assert getstate() == before
+    with replay(path, fault_rules=[]):
+        assert [fetch(i) for i in range(12)] == list(range(12))
+
+
+def test_faults_override_recorded_errors_only_when_triggered(tmp_path: Path) -> None:
+    path = tmp_path / "failed.json"
+
+    @trace
+    async def query() -> None:
+        raise LookupError("original")
+
+    with record(path), pytest.raises(LookupError):
+        asyncio.run(query())
+    rule = {
+        "tool_name": "query",
+        "error_type": "runtime_error",
+        "message": "unavailable",
+    }
+    with (
+        replay(path, fault_rules=[{**rule, "probability": 0}]),
+        pytest.raises(LookupError, match="original"),
+    ):
+        asyncio.run(query())
+    with (
+        replay(path, fault_rules=[rule]),
+        pytest.raises(RuntimeError, match="^unavailable$"),
+    ):
+        asyncio.run(query())
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("probability", -0.1),
+        ("probability", 1.1),
+        ("probability", float("nan")),
+        ("on_call_index", -1),
+        ("error_type", "unsupported"),
+        ("tool_name", " "),
+    ],
+)
+def test_invalid_fault_rule(tmp_path: Path, field: str, value: object) -> None:
+    rule = {"tool_name": "query", "error_type": "timeout", field: value}
+    with (
+        pytest.raises(ValidationError, match=field),
+        replay(tmp_path / "missing.json", fault_rules=[rule]),
+    ):
+        pytest.fail("Invalid fault rule accepted")
+
+
+@pytest.mark.parametrize("kind", ["timeout", "runtime_error", "rate_limit"])
+def test_cli_fault_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("agent.py").write_text(
+        "from evaltrace import trace\n"
+        "@trace\ndef read():\n    return 'live'\nprint(read())\n"
+    )
+    runner = CliRunner()
+    args = ["trace.json", "agent.py"]
+    assert runner.invoke(app, ["record", *args]).exit_code == 0
+    result = runner.invoke(
+        app, ["replay", *args, "--fault-tool", "read", "--fault-type", kind]
+    )
+    assert result.exit_code == 1, result.output
+    assert result.output.strip() == f"Injected {kind} for tool 'read' at call index 0"
+    for flags in (["--fault-type", kind], ["--fault-tool", "read"]):
+        bad = runner.invoke(app, ["replay", *args, *flags])
+        assert bad.exit_code == 2 and "together" in bad.output
