@@ -19,13 +19,23 @@ jobs:
           python-version: '3.13'
       - name: Install development and packaging tools
         run: python -m pip install -e '.[dev]' build twine
+      - name: Verify release tag matches the package version
+        run: |
+          python - <<'PYTHON'
+          import os
+          from importlib.metadata import version
+
+          expected = "v" + version("evaltrace")
+          if os.environ["GITHUB_REF_NAME"] != expected:
+              raise SystemExit(f"Expected tag {expected} for the installed package")
+          PYTHON
       - name: Run tests
         run: python -m pytest
       - name: Build wheel and source distribution
         run: python -m build
       - name: Validate distributions
         run: python -m twine check --strict dist/*
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: distributions
           path: dist/
@@ -44,3 +54,44 @@ jobs:
           path: dist/
       - name: Publish to PyPI with Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: distributions
+          path: dist/
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          if [[ -f CHANGELOG.md ]]; then
+            awk -v tag="$TAG" '
+              /^## / { if (found) exit; found = ($2 == tag); next }
+              found { print }
+            ' CHANGELOG.md > "$notes"
+          fi
+          options=(--verify-tag --title "EvalTrace $TAG")
+          if [[ -s "$notes" ]] && grep -q '[^[:space:]]' "$notes"; then
+            options+=(--notes-file "$notes")
+          else
+            options+=(--generate-notes)
+          fi
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            options+=(--latest)
+          else
+            options+=(--prerelease --latest=false)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${options[@]}" dist/*.whl dist/*.tar.gz
