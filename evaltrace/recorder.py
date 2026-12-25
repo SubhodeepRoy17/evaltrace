@@ -13,6 +13,7 @@ from typing import Any, ParamSpec, TypeVar, cast
 
 from pydantic import BaseModel, JsonValue
 
+from .replayer import _active_replay
 from .schema import Cassette, CassetteMetadata, ToolCallEvent, save_json
 
 _P = ParamSpec("_P")
@@ -91,6 +92,18 @@ def record(
         _active.reset(token)
 
 
+def _snapshot_args(
+    func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, JsonValue]:
+    try:
+        arguments = inspect.signature(func).bind(*args, **kwargs).arguments
+    except (TypeError, ValueError):
+        # Let the original function handle invalid calls.
+        arguments = {"args": args, "kwargs": kwargs}
+    snapshot = redact(arguments)
+    return snapshot if isinstance(snapshot, dict) else {"args": snapshot}
+
+
 @contextmanager
 def _capture(
     cassette: Cassette,
@@ -98,16 +111,10 @@ def _capture(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Iterator[ToolCallEvent]:
-    try:
-        arguments = inspect.signature(func).bind(*args, **kwargs).arguments
-    except (TypeError, ValueError):
-        # Let the original function handle invalid calls.
-        arguments = {"args": args, "kwargs": kwargs}
-    snapshot = redact(arguments)
     event = ToolCallEvent(
         id=str(len(cassette.events) + 1),
         tool_name=func.__name__,
-        args=snapshot if isinstance(snapshot, dict) else {"args": snapshot},
+        args=_snapshot_args(func, args, kwargs),
     )
     # Reserve the position before execution so concurrent calls keep invocation order.
     cassette.events.append(event)
@@ -125,11 +132,16 @@ def _capture(
 
 
 def trace(func: Callable[_P, _R]) -> Callable[_P, _R]:
-    """Record a sync or async tool only while a recording is active."""
+    """Replay, record, or directly execute a sync or async tool."""
     if inspect.iscoroutinefunction(func):
 
         @wraps(func)
         async def async_wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
+            player = _active_replay.get()
+            if player is not None:
+                return cast(
+                    _R, player.call(func.__name__, _snapshot_args(func, args, kwargs))
+                )
             cassette = _active.get()
             if cassette is None:
                 return await func(*args, **kwargs)
@@ -142,6 +154,11 @@ def trace(func: Callable[_P, _R]) -> Callable[_P, _R]:
 
     @wraps(func)
     def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        player = _active_replay.get()
+        if player is not None:
+            return cast(
+                _R, player.call(func.__name__, _snapshot_args(func, args, kwargs))
+            )
         cassette = _active.get()
         if cassette is None:
             return func(*args, **kwargs)
