@@ -1,11 +1,15 @@
 """Plain text, HTML, and GitHub renderers for cassette comparisons."""
 
 import json
-
+from collections import Counter
 from html import escape
 from itertools import zip_longest
+from math import isfinite
 
-from .diff import ArgDiff, DiffReport, TimelineCall
+from .diff import ArgDiff, DiffReport, TimelineCall, normalized_events
+from .policy import Policy
+from .privacy import sanitize
+from .schema import Cassette, ToolCallEvent
 from .suite import SuiteReport, UsageStats
 
 
@@ -280,4 +284,77 @@ def format_stats(stats: UsageStats) -> str:
         [f"  {count}x {tool}  ({file})" for file, tool, count in stats.hotspots]
         or ["  None"]
     )
+    return "\n".join(lines)
+
+
+def _usage(event: ToolCallEvent) -> str:
+    """Read explicit usage from JSON tool results without allocating run totals."""
+    result = event.result if isinstance(event.result, dict) else {}
+    usage = result.get("usage", result)
+    if not isinstance(usage, dict):
+        usage = {}
+    tokens = usage.get("total_tokens")
+    cost = usage.get("cost_usd", usage.get("total_cost_usd", result.get("cost_usd")))
+    token_text = str(tokens) if type(tokens) is int and tokens >= 0 else "—"
+    cost_text = (
+        f"${cost:.6f}"
+        if type(cost) in (int, float) and isfinite(cost) and cost >= 0
+        else "—"
+    )
+    return f"{token_text} tokens · {cost_text}"
+
+
+def format_inspect(
+    cassette: Cassette, policy: Policy, *, full: bool = False, color: bool = False
+) -> str:
+    """Show calls in invocation order. Scale all bars against the longest call."""
+
+    def paint(value: str, code: int) -> str:
+        return f"\033[1;{code}m{value}\033[0m" if color else value
+
+    def preview(value: object) -> str:
+        text = json.dumps(
+            value, ensure_ascii=False, sort_keys=True, indent=2 if full else None
+        )
+        if full:
+            return text.replace("\n", "\n            ")
+        return text if len(text) <= 68 else text[:67] + "…"
+
+    events = sanitize(cassette, policy.patterns).events
+    keys = [
+        (event.tool_name, json.dumps(event.args, sort_keys=True))
+        for event in normalized_events(cassette, policy)
+    ]
+    counts = Counter(keys)
+    slowest = max((event.latency_ms for event in events), default=0)
+    meta = cassette.metadata
+    lines = [
+        paint("EvalTrace · Tool timeline", 96),
+        f"{len(events)} calls · {meta.total_tokens} tokens · ${meta.total_cost_usd:.6f} total",
+        f"Longest call: {slowest:.2f} ms · — = usage unavailable",
+    ]
+    for i, (event, key) in enumerate(zip(events, keys, strict=True), 1):
+        width = (
+            max(1, round(event.latency_ms / slowest * 20)) if event.latency_ms else 0
+        )
+        bar = paint("█" * width, 91 if event.error is not None else 96) + "░" * (
+            20 - width
+        )
+        name = json.dumps(event.tool_name, ensure_ascii=False)[1:-1]
+        label = f"#{i:02d}  {paint(name, 96)}"
+        if counts[key] > policy.max_loops:
+            label += paint(f"  LOOP ×{counts[key]}", 93)
+        if event.error is not None:
+            label += paint("  ERROR", 91)
+        lines.extend(
+            [
+                "",
+                label,
+                f"     {bar}  {event.latency_ms:.2f} ms · {_usage(event)}",
+                f"     args   {preview(event.args)}",
+                f"     error  {preview(event.error)}"
+                if event.error is not None
+                else f"     result {preview(event.result)}",
+            ]
+        )
     return "\n".join(lines)

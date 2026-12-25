@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -323,3 +324,167 @@ def test_stats_no_events(tmp_path: Path) -> None:
     path.write_text("{}")
     result = runner.invoke(app, ["stats", str(path)])
     assert result.exit_code == 0 and "Average latency: 0.00 ms" in result.output
+
+
+def test_inspect_timeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    cassette = load_json(samples / "regression.json")
+    first, second, third = cassette.events
+    first.latency_ms = 0
+    second.latency_ms = 50
+    second.result = {
+        "usage": {"total_tokens": 8, "cost_usd": 0.004},
+        "text": "a" * 100 + "end-marker",
+    }
+    third.error = "failed for jane@example.org"
+    cassette.metadata.total_tokens = 12
+    save_json(cassette, "demo.json")
+    result = runner.invoke(app, ["inspect", "demo.json"])
+    assert result.exit_code == 0, result.output
+    assert result.output.count("LOOP ×3") == 3
+    assert "#01  find_room" in result.output and "#03" in result.output
+    assert "░" * 20 in result.output and "█" * 20 in result.output
+    assert "█" * 10 + "░" * 10 in result.output
+    assert "12 tokens" in result.output and "8 tokens · $0.004000" in result.output
+    assert "ERROR" in result.output and "[REDACTED]" in result.output
+    assert "end-marker" not in result.output and "\x1b" not in result.output
+    full = runner.invoke(app, ["inspect", "demo.json", "--full"])
+    assert "end-marker" in full.output and "jane@example.org" not in full.output
+
+
+def test_inspect_terminal_color(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr("evaltrace.cli.sys", SimpleNamespace(stdout=terminal))
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    args = ["inspect", baseline]
+    colored = runner.invoke(app, args, color=True)
+    assert colored.exit_code == 0 and "\x1b[" in colored.output
+    monkeypatch.setenv("NO_COLOR", "")
+    plain = runner.invoke(app, args, color=True)
+    assert plain.exit_code == 0 and "\x1b[" not in plain.output
+
+
+def test_inspect_zero_and_empty(tmp_path: Path) -> None:
+    path = tmp_path / "empty.json"
+    path.write_text("{}")
+    assert "0 calls" in runner.invoke(app, ["inspect", str(path)]).output
+    cassette = load_json(baseline)
+    cassette.events[0].latency_ms = 0
+    save_json(cassette, path)
+    assert "░" * 20 in runner.invoke(app, ["inspect", str(path)]).output
+
+
+def test_redact_output_and_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = Path("raw.json")
+    Path("custom.yaml").write_text(r"custom_redaction_patterns: ['staff-\d+']")
+    cassette = load_json(baseline)
+    event = cassette.events[0]
+    cassette.metadata.model = "staff-234"
+    event.args = {
+        "token": "hidden",
+        "nested": [{"contact": "jane@example.org", "note": "staff-234"}],
+    }
+    event.result = {
+        "text": "123-45-6789 and (415) 555-0100",
+        "code": "ghp_123abc",
+        "safe": True,
+    }
+    event.error = "denied Bearer private"
+    save_json(cassette, path)
+    original = path.read_bytes()
+    args = ["redact", str(path), "--policy", "custom.yaml"]
+    stdout = runner.invoke(app, args)
+    assert stdout.exit_code == 0
+    for item in (
+        "staff-234",
+        "hidden",
+        "jane@example.org",
+        "123-45-6789",
+        "555-0100",
+        "ghp_123abc",
+        "private",
+    ):
+        assert item not in stdout.output
+    assert json.loads(stdout.output)["events"][0]["result"]["safe"] is True
+    result = runner.invoke(app, [*args, "--output", "clean/copy.json"])
+    assert result.exit_code == 0 and not result.output
+    assert path.read_bytes() == original
+    assert load_json("clean/copy.json").model_dump(mode="json") == json.loads(
+        stdout.output
+    )
+    assert runner.invoke(app, ["doctor", "clean/copy.json"]).exit_code == 0
+
+
+def test_redact_in_place_and_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("evaltrace.yaml").write_text("custom_redaction_patterns: ['acct-[0-9]+']")
+    cassette = load_json(baseline)
+    cassette.events[0].result = "acct-123 sk-example"
+    path = Path("raw.json")
+    save_json(cassette, path)
+    original = path.read_bytes()
+    args = ["redact", str(path)]
+    for flags in (
+        ["--in-place", "--output", "copy.json"],
+        ["--output", str(path)],
+        ["--in-place", "--policy", "missing"],
+    ):
+        assert runner.invoke(app, [*args, *flags]).exit_code == 2
+        assert path.read_bytes() == original
+    result = runner.invoke(app, [*args, "--in-place"])
+    assert result.exit_code == 0
+    assert load_json(path).events[0].result == "[REDACTED] [REDACTED]"
+    path.write_text('{"token":"do-not-print"}')
+    result = runner.invoke(app, [*args, "--in-place"])
+    assert result.exit_code == 2 and "do-not-print" not in result.output
+    assert path.read_text() == '{"token":"do-not-print"}'
+
+
+@pytest.mark.parametrize(
+    "args", [["inspect"], ["redact"], ["diff", "--watch", baseline]]
+)
+def test_missing_cassette(args: list[str], tmp_path: Path) -> None:
+    result = runner.invoke(app, [*args, str(tmp_path / "missing.json")])
+    assert result.exit_code == 2
+    assert "Cannot" in result.output and "Traceback" not in result.output
+
+
+def test_diff_watch_recovers_and_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    save_json(load_json(baseline), "left.json")
+    save_json(load_json(candidate), "right.json")
+    Path("rule.yaml").write_text("max_cost_increase_pct: 5")
+    changes = iter(
+        [
+            lambda: None,
+            lambda: Path("right.json").write_text("{"),
+            lambda: save_json(load_json(baseline), "right.json"),
+            lambda: save_json(load_json(samples / "regression.json"), "left.json"),
+        ]
+    )
+
+    def tick(seconds: float) -> None:
+        change = next(changes, None)
+        if change is None:
+            raise KeyboardInterrupt
+        change()
+
+    monkeypatch.setattr("evaltrace.cli.time.sleep", tick)
+    result = runner.invoke(
+        app, ["diff", "--watch", "left.json", "right.json", "--policy", "rule.yaml"]
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output.count("Evaltrace |") == 3
+    assert (
+        "FAIL" in result.output
+        and "PASS" in result.output
+        and "2 removed" in result.output
+    )
+    assert "Waiting for valid" in result.output and "\x1b" not in result.output

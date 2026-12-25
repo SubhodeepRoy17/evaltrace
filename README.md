@@ -107,6 +107,22 @@ Argument diffs
 
 To reproduce the failure in the demo, run the same command with `examples/cassettes/regression.json` as the candidate. The invented coupon appears in the argument diff. The third identical lookup triggers exit **1**.
 
+### Inspect, watch, and redact
+
+```bash
+evaltrace inspect examples/cassettes/regression.json
+evaltrace inspect examples/cassettes/regression.json --full
+evaltrace diff --watch examples/cassettes/baseline.json examples/cassettes/candidate.json
+evaltrace redact examples/cassettes/candidate.json --output clean.json
+evaltrace doctor clean.json
+```
+
+- **Inspect** scales latency bars to the slowest call and marks loops. Use `--full` to expand masked previews. The header shows run totals. A dash means the tool result lacks per-call usage data.
+- **Watch** refreshes the terminal report when either file or the policy changes. Press Ctrl+C to stop.
+- **Redact** prints scrubbed JSON by default. Use `--output` for a copy or `--in-place` to replace the source. Review the result before sharing it, as patterns can miss sensitive data.
+
+All three commands read `evaltrace.yaml` when present. Watch and redact also accept `--policy path/to/policy.yaml`.
+
 ## Key Capabilities
 
 | Capability | What you can do |

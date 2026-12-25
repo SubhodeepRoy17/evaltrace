@@ -1,29 +1,33 @@
-import re
-from collections.abc import Iterator
+import os
+import sys
+import time
 from enum import Enum
 from math import fsum
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import typer
 import yaml
-from pydantic import JsonValue, ValidationError
+from pydantic import ValidationError
 
 from .banner import print_banner
 from .diff import Policy, diff_cassettes, load_policy
 from .formatters import (
     format_github_markdown,
     format_html,
-    format_terminal,
+    format_inspect,
     format_json,
-    format_suite_terminal,
-    format_suite_markdown,
-    format_suite_html,
     format_stats,
+    format_suite_html,
+    format_suite_markdown,
+    format_suite_terminal,
+    format_terminal,
 )
-from .suite import collect_stats, compare_suite
 from .mcp_proxy import run_proxy
 from .policy import project_policy
+from .privacy import sanitize, scan
 from .schema import load_json
+from .suite import collect_stats, compare_suite
 
 app = typer.Typer(rich_markup_mode=None)
 
@@ -82,6 +86,9 @@ def _write_report(content: str, output: Path | None, passed: bool) -> None:
 def diff(
     baseline: Path,
     candidate: Path,
+    watch: bool = typer.Option(
+        False, "--watch", help="Refresh the terminal diff on file changes."
+    ),
     policy: Path | None = typer.Option(
         None, help="Defaults to evaltrace.yaml if present."
     ),
@@ -91,6 +98,11 @@ def diff(
     format: OutputFormat = typer.Option(OutputFormat.terminal, "--format"),
 ) -> None:
     """Compare cassettes and exit 1 for policy violations."""
+    if watch:
+        if output is not None or format != OutputFormat.terminal:
+            raise typer.BadParameter("--watch requires terminal output to stdout.")
+        _watch(baseline, candidate, policy)
+        return
     try:
         report = diff_cassettes(
             load_json(baseline),
@@ -170,57 +182,6 @@ def proxy(
     raise typer.Exit(status)
 
 
-_CREDENTIAL_FIELD = re.compile(
-    r"(?:^|[_-])(?:api[_-]?key|(?:access|refresh|auth|id)?[_-]?token|"
-    r"authorization|password|(?:client[_-]?)?secret|private[_-]?key)$",
-    re.I,
-)
-_CREDENTIAL = re.compile(
-    r"\b(?:sk-[\w-]+|gh[pousr]_[\w]+|github_pat_[\w]+|AKIA[A-Z0-9]{16}|"
-    r"eyJ[\w-]+\.[\w-]+\.[\w-]+|Bearer\s+[\w.~+/=-]+)|"
-    r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|"
-    r"""\b(?:api[_-]?key|(?:access|refresh|auth)?[_-]?token|password|secret)["']?\s*[:=]\s*["']?[\w.+/=-]+""",
-    re.I,
-)
-_PII = {
-    "email": re.compile(r"\b[\w.%+-]+@[\w.-]+\.[a-zA-Z]{2,}\b"),
-    "SSN": re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
-    "phone": re.compile(
-        r"(?<!\w)(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4}\b"
-    ),
-}
-
-
-def _scan(
-    value: JsonValue, patterns: tuple[re.Pattern[str], ...], path: str = "$"
-) -> Iterator[tuple[str, str]]:
-    """Use positions for arbitrary JSON keys so diagnostics never expose key text."""
-    if isinstance(value, dict):
-        for index, (key, item) in enumerate(value.items()):
-            field = (
-                f"{path}.{key}"
-                if path in ("$", "$.metadata")
-                or re.fullmatch(r"\$\.events\[\d+\]", path)
-                else f"{path}[field {index + 1}]"
-            )
-            yield from _scan(key, patterns, f"{field} (key)")
-            if _CREDENTIAL_FIELD.search(key) and item not in (None, "", "[REDACTED]"):
-                yield "secret", field
-            else:
-                yield from _scan(item, patterns, field)
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from _scan(item, patterns, f"{path}[{index}]")
-    elif isinstance(value, str):
-        if _CREDENTIAL.search(value) or any(
-            pattern.search(value) for pattern in patterns
-        ):
-            yield "secret", path
-        for kind, pattern in _PII.items():
-            if pattern.search(value):
-                yield kind, path
-
-
 @app.command()
 def doctor(cassette_path: Path) -> None:
     """Validate a cassette, summarize tool calls, and flag sensitive data."""
@@ -254,7 +215,7 @@ def doctor(cassette_path: Path) -> None:
 
     secrets = 0
     warnings = 0
-    for kind, path in _scan(cassette.model_dump(mode="json"), patterns):
+    for kind, path in scan(cassette.model_dump(mode="json"), patterns):
         if kind == "secret":
             secrets += 1
             typer.echo(f"Potential unredacted secret at {path}")
@@ -265,3 +226,119 @@ def doctor(cassette_path: Path) -> None:
         raise typer.Exit(1)
     if not warnings:
         typer.echo("No potential secrets or PII detected.")
+
+
+def _stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_mtime_ns, info.st_size, info.st_ino
+
+
+def _watch(baseline: Path, candidate: Path, policy: Path | None) -> None:
+    paths = (baseline, candidate, policy or Path("evaltrace.yaml"))
+    previous = None
+    try:
+        while True:
+            current = tuple(_stamp(path) for path in paths)
+            if current != previous:
+                try:
+                    report = diff_cassettes(
+                        load_json(baseline),
+                        load_json(candidate),
+                        load_policy(policy) if policy else project_policy(),
+                    )
+                except (OSError, ValueError, yaml.YAMLError):
+                    if previous is None:
+                        typer.echo(
+                            "Cannot start watch. Check cassette and policy files.",
+                            err=True,
+                        )
+                        raise typer.Exit(2)
+                    typer.echo("Waiting for valid cassettes and policy…", err=True)
+                else:
+                    if sys.stdout.isatty():
+                        sys.stdout.write("\033[2J\033[H")
+                    typer.echo(format_terminal(report))
+                previous = current
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        return
+    except OSError as exc:
+        typer.echo(f"Cannot watch files: {exc.strerror}", err=True)
+        raise typer.Exit(2) from exc
+
+
+@app.command("inspect")
+def inspect_cassette(
+    cassette_path: Path,
+    full: bool = typer.Option(
+        False, "--full", help="Expand masked argument and result previews."
+    ),
+) -> None:
+    """Display the tool timeline with relative latency and loop markers."""
+    try:
+        policy = project_policy()
+        cassette = load_json(cassette_path)
+        color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+        typer.echo(
+            format_inspect(cassette, policy, full=full, color=color), color=color
+        )
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        typer.echo(
+            "Cannot inspect cassette. Check the file and evaltrace.yaml.", err=True
+        )
+        raise typer.Exit(2) from exc
+
+
+def _replace_file(destination: Path, content: str) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    stream = NamedTemporaryFile(
+        mode="w", dir=destination.parent, encoding="utf-8", delete=False
+    )
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(content)
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@app.command()
+def redact(
+    cassette_path: Path,
+    in_place: bool = typer.Option(
+        False, "--in-place", help="Atomically replace the input cassette."
+    ),
+    output: Path | None = typer.Option(
+        None, "--output", help="Write a scrubbed copy instead of stdout."
+    ),
+    policy: Path | None = typer.Option(
+        None, "--policy", help="Defaults to evaltrace.yaml if present."
+    ),
+) -> None:
+    """Mask credentials and personal data in an existing cassette."""
+    if in_place and output is not None:
+        raise typer.BadParameter("Choose only one of --in-place and --output.")
+    try:
+        if output is not None and output.exists() and output.samefile(cassette_path):
+            raise typer.BadParameter("Use --in-place to replace the input cassette.")
+        rules = load_policy(policy) if policy else project_policy()
+        clean = sanitize(load_json(cassette_path), rules.patterns)
+        content = clean.model_dump_json(indent=2)
+        destination = cassette_path if in_place else output
+        if destination is not None:
+            _replace_file(destination, content + "\n")
+        else:
+            typer.echo(content)
+    except OSError as exc:
+        typer.echo(f"Cannot redact cassette: {exc.strerror}", err=True)
+        raise typer.Exit(2) from exc
+    except (ValueError, yaml.YAMLError) as exc:
+        typer.echo(
+            "Cannot redact cassette. Check the schema, policy, and conflicting redacted keys.",
+            err=True,
+        )
+        raise typer.Exit(2) from exc
