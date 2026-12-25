@@ -17,8 +17,9 @@ from .adapters import (
     import_jsonl,
     merge_cassettes,
 )
+from .agent import run_script
 from .banner import print_banner
-from .diff import Policy, diff_cassettes, load_policy
+from .diff import diff_cassettes, load_policy
 from .formatters import (
     format_github_markdown,
     format_html,
@@ -33,6 +34,9 @@ from .formatters import (
 from .mcp_proxy import run_proxy
 from .policy import project_policy
 from .privacy import sanitize, scan
+from .project import initialize
+from .recorder import record
+from .replayer import CassetteMismatchError, replay
 from .schema import load_json
 from .suite import collect_stats, compare_suite
 
@@ -65,16 +69,66 @@ def main(
 
 
 @app.command()
-def init() -> None:
-    """Create a starter evaltrace.yaml without overwriting existing settings."""
-    path = Path("evaltrace.yaml")
+def init(
+    project: bool = typer.Option(
+        False, "--project", help="Also create cassettes/ and a pull request workflow."
+    ),
+    directory: Path = typer.Argument(Path("."), help="Target project directory."),
+) -> None:
+    """Create a policy or scaffold a project without overwriting files."""
     try:
-        with path.open("x", encoding="utf-8") as stream:
-            yaml.safe_dump(Policy().model_dump(), stream, sort_keys=False)
-    except OSError as exc:
-        typer.echo(f"Cannot create {path}: {exc}", err=True)
+        created = initialize(directory, project=project)
+    except FileExistsError as exc:
+        typer.echo(f"Already exists: {exc.filename}. Keeping existing file.", err=True)
         raise typer.Exit(1) from exc
-    typer.echo(f"Created {path}")
+    except OSError as exc:
+        typer.echo(f"Cannot initialize {directory}: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    for name in created:
+        typer.echo(f"Created {directory / name}")
+    if not created:
+        typer.echo("Project already initialized.")
+
+
+@app.command("record")
+def record_agent(
+    cassette: Path = typer.Argument(..., dir_okay=False),
+    script: Path = typer.Argument(..., exists=True, dir_okay=False),
+    arguments: list[str] | None = typer.Argument(None),
+) -> None:
+    """Record @trace calls in a Python script. Pass script options after --."""
+    if cassette.exists() and cassette.samefile(script):
+        raise typer.BadParameter("The cassette and script must be different files.")
+    try:
+        with record(cassette.resolve()):
+            run_script(script, arguments or [])
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        typer.echo(f"Cannot record: {exc}", err=True)
+        raise typer.Exit(2) from exc
+
+
+class ReplayMode(str, Enum):
+    strict = "strict"
+    fuzzy = "fuzzy"
+
+
+@app.command("replay")
+def replay_agent(
+    cassette: Path = typer.Argument(..., dir_okay=False),
+    script: Path = typer.Argument(..., exists=True, dir_okay=False),
+    arguments: list[str] | None = typer.Argument(None),
+    mode: ReplayMode = typer.Option(ReplayMode.strict, "--mode"),
+) -> None:
+    """Run a Python script with saved @trace responses."""
+    try:
+        with replay(cassette, mode=mode.value):
+            run_script(script, arguments or [])
+    except CassetteMismatchError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        typer.echo(f"Cannot replay: {exc}", err=True)
+        raise typer.Exit(2) from exc
 
 
 def _write_report(content: str, output: Path | None, passed: bool) -> None:

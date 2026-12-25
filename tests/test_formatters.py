@@ -8,28 +8,34 @@ from evaltrace.diff import DiffReport, Policy, diff_cassettes
 from evaltrace.formatters import format_html
 from evaltrace.schema import load_json
 
-SAMPLES = Path(__file__).resolve().parents[1] / "examples" / "cassettes"
 
-
-def test_html_preserves_unchanged_calls_and_round_trips() -> None:
-    baseline = load_json(SAMPLES / "baseline.json")
-    report = diff_cassettes(baseline, baseline)
+def test_html_preserves_unchanged_calls_and_round_trips(
+    baseline: str,
+) -> None:
+    original = load_json(baseline)
+    report = diff_cassettes(original, original)
     html = format_html(DiffReport.model_validate_json(report.model_dump_json()))
     assert html.startswith("<!DOCTYPE html>")
     assert "<style>" in html and "<script" not in html and "<link" not in html
     assert "PASS" in html and "Cost delta" in html and "Latency delta" in html
     assert "Baseline · 1" in html and "Candidate · 1" in html
-    assert html.count("<code>find_room</code>") == 2
+    assert html.count("<code>read_index</code>") == 2
     assert "No argument changes" in html
-    assert "B12" not in html
-    baseline.events.clear()
-    assert "No tool calls" in format_html(diff_cassettes(baseline, baseline))
+    assert "payload-42" not in html
+    original.events.clear()
+    assert "No tool calls" in format_html(diff_cassettes(original, original))
 
 
-def test_html_escapes_failures_and_json_and_marks_loops() -> None:
-    old = load_json(SAMPLES / "baseline.json")
-    new = load_json(SAMPLES / "candidate.json")
-    new.events[0].args = {"city": "</pre><script>alert(1)</script>", "<extra>": None}
+def test_html_escapes_failures_and_json_and_marks_loops(
+    baseline: str,
+    candidate: str,
+) -> None:
+    old = load_json(baseline)
+    new = load_json(candidate)
+    new.events[0].args = {
+        "partition": "</pre><script>alert(1)</script>",
+        "<extra>": None,
+    }
     extra = new.events[0].model_copy(update={"tool_name": "<img src=x>"})
     new.events.extend([extra] * 3)
     html = format_html(diff_cassettes(old, new))
@@ -43,11 +49,13 @@ def test_html_escapes_failures_and_json_and_marks_loops() -> None:
         and "<pre>null</pre>" in html
     )
     assert "<script" not in html and "<img" not in html
-    assert "&lt;script&gt;" in html and '"Lisbon"' in html
+    assert "&lt;script&gt;" in html and '"alpha"' in html
 
 
-def test_html_timeline_distinguishes_reordering_and_allowed_removal() -> None:
-    old = load_json(SAMPLES / "baseline.json")
+def test_html_timeline_distinguishes_reordering_and_allowed_removal(
+    baseline: str,
+) -> None:
+    old = load_json(baseline)
     old.events.extend(
         old.events[0].model_copy(update={"tool_name": name}) for name in ("book", "pay")
     )
@@ -60,14 +68,16 @@ def test_html_timeline_distinguishes_reordering_and_allowed_removal() -> None:
 
 
 @pytest.mark.parametrize("status", [0, 1])
-def test_cli_html_output(tmp_path: Path, monkeypatch, status: int) -> None:
+def test_cli_html_output(
+    baseline: str, candidate: str, tmp_path: Path, monkeypatch, status: int
+) -> None:
     monkeypatch.chdir(tmp_path)
     if status:
         Path("evaltrace.yaml").write_text("max_cost_increase_pct: 5\n")
     args = [
         "diff",
-        str(SAMPLES / "baseline.json"),
-        str(SAMPLES / "candidate.json"),
+        baseline,
+        candidate,
         "--format",
         "html",
     ]

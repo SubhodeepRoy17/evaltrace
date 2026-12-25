@@ -11,8 +11,6 @@ from evaltrace.adapters import (
 )
 from evaltrace.schema import load_json
 
-samples = Path(__file__).resolve().parents[1] / "examples" / "cassettes"
-
 
 def test_import_tool_log(tmp_path: Path) -> None:
     path = tmp_path / "calls.jsonl"
@@ -32,8 +30,8 @@ def test_import_tool_log(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("empty", [True, False])
-def test_jsonl_round_trip(tmp_path: Path, empty: bool) -> None:
-    cassette = load_json(samples / "regression.json")
+def test_jsonl_round_trip(repeated: str, tmp_path: Path, empty: bool) -> None:
+    cassette = load_json(repeated)
     cassette.metadata.total_tokens = 112
     cassette.events[-1].error = "line one\nline two"
     if empty:
@@ -56,28 +54,33 @@ def test_invalid_line_number(tmp_path: Path, bad: str) -> None:
         import_jsonl(path)
 
 
-def test_mermaid_reuses_participants_and_escapes_labels() -> None:
-    cassette = load_json(samples / "regression.json")
+def test_mermaid_reuses_participants_and_escapes_labels(
+    repeated: str,
+) -> None:
+    cassette = load_json(repeated)
     cassette.events[-1].error = "sensitive error"
     cassette.events[-1].tool_name = "x;\nAgent->>B: injected"
     diagram = export_mermaid(cassette)
     assert diagram.startswith("sequenceDiagram\n    participant Agent\n")
-    assert diagram.count("participant Tool1 as find_room") == 1
+    assert diagram.count("participant Tool1 as read_index") == 1
     assert diagram.count("Agent->>Tool") == len(cassette.events)
     assert "Tool1-->>Agent: ok" in diagram
     assert f"Tool2-->>Agent: error ({cassette.events[-1].latency_ms:.2f} ms)" in diagram
     assert "sensitive error" not in diagram and "Agent->>B" not in diagram
 
 
-def test_merge_preserves_order_and_inputs() -> None:
-    left = load_json(samples / "baseline.json")
-    right = load_json(samples / "candidate.json")
+def test_merge_preserves_order_and_inputs(
+    baseline: str,
+    candidate: str,
+) -> None:
+    left = load_json(baseline)
+    right = load_json(candidate)
     left.metadata.total_tokens = 19
     right.metadata.total_tokens = 31
     right.metadata.model = "other"
     right.metadata.prompt_hash = "other"
     merged = merge_cassettes([right, left])
-    assert [e.args["city"] for e in merged.events] == ["Porto", "Lisbon"]
+    assert [e.args["partition"] for e in merged.events] == ["beta", "alpha"]
     assert [e.id for e in merged.events] == ["1", "2"]
     assert left.events[0].id == "1"
     assert merged.metadata.total_tokens == 50

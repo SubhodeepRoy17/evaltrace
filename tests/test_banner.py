@@ -69,16 +69,16 @@ def test_no_banner(
 
 @pytest.mark.parametrize("output", ["markdown", "html"])
 def test_clean_diff_stdout(
-    output: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    baseline: str,
+    candidate: str,
+    output: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    samples = Path(__file__).resolve().parents[1] / "examples" / "cassettes"
-    baseline, candidate = samples / "baseline.json", samples / "candidate.json"
     report = diff_cassettes(load_json(baseline), load_json(candidate))
     render = format_html if output == "html" else format_github_markdown
-    result = runner.invoke(
-        app, ["diff", str(baseline), str(candidate), "--format", output]
-    )
+    result = runner.invoke(app, ["diff", baseline, candidate, "--format", output])
     assert result.exit_code == 0, result.output
     assert result.output == render(report) + "\n"
 

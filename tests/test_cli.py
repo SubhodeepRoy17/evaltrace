@@ -11,9 +11,6 @@ from evaltrace.diff import Policy, load_policy
 from evaltrace.schema import load_json, save_json
 
 runner = CliRunner()
-samples = Path(__file__).resolve().parents[1] / "examples" / "cassettes"
-baseline = str(samples / "baseline.json")
-candidate = str(samples / "candidate.json")
 
 
 def test_init_preserves_existing_policy(tmp_path: Path, monkeypatch) -> None:
@@ -27,7 +24,9 @@ def test_init_preserves_existing_policy(tmp_path: Path, monkeypatch) -> None:
     assert load_policy().max_loops == 4
 
 
-def test_diff_status_and_policy(tmp_path: Path, monkeypatch) -> None:
+def test_diff_status_and_policy(
+    baseline: str, candidate: str, tmp_path: Path, monkeypatch
+) -> None:
     monkeypatch.chdir(tmp_path)
     args = ["diff", baseline, candidate]
     result = runner.invoke(app, args)
@@ -42,7 +41,9 @@ def test_diff_status_and_policy(tmp_path: Path, monkeypatch) -> None:
     assert runner.invoke(app, [*args, "--policy", "missing.yaml"]).exit_code == 2
 
 
-def test_markdown_failure_includes_details(tmp_path: Path, monkeypatch) -> None:
+def test_markdown_failure_includes_details(
+    baseline: str, candidate: str, tmp_path: Path, monkeypatch
+) -> None:
     monkeypatch.chdir(tmp_path)
     run = load_json(candidate)
     run.events *= 3
@@ -53,7 +54,7 @@ def test_markdown_failure_includes_details(tmp_path: Path, monkeypatch) -> None:
     assert "| Added | Removed |" in result.output
     assert "<details><summary>Argument diffs (1)" in result.output
     assert "<details><summary>Loops (1)" in result.output
-    assert '"Lisbon" -> "Porto"' in result.output
+    assert '"alpha" -> "beta"' in result.output
     assert result.output.count("<details>") == result.output.count("</details>")
 
 
@@ -69,7 +70,7 @@ def test_proxy_forwards_server_flags(monkeypatch) -> None:
     assert runner.invoke(app, ["proxy", "--record", "out", *args[1:]]).exit_code == 2
 
 
-def test_doctor_stats_and_redaction(tmp_path: Path) -> None:
+def test_doctor_stats_and_redaction(baseline: str, tmp_path: Path) -> None:
     cassette = load_json(baseline)
     cassette.events[0].args = {"api_key": "[REDACTED]", "log": "token=[REDACTED]"}
     cassette.events *= 2
@@ -113,7 +114,7 @@ def test_doctor_invalid_schema_hides_input(tmp_path: Path, data: str) -> None:
         "ghp_privatevalue",
     ],
 )
-def test_doctor_nested_secrets(tmp_path: Path, secret: object) -> None:
+def test_doctor_nested_secrets(baseline: str, tmp_path: Path, secret: object) -> None:
     cassette = load_json(baseline)
     cassette.events[0].result = {"records": [{"credentials": secret}]}
     path = tmp_path / "leak.json"
@@ -126,7 +127,9 @@ def test_doctor_nested_secrets(tmp_path: Path, secret: object) -> None:
     assert path.read_bytes() == original
 
 
-def test_doctor_reports_multiple_locations_without_values(tmp_path: Path) -> None:
+def test_doctor_reports_multiple_locations_without_values(
+    baseline: str, tmp_path: Path
+) -> None:
     cassette = load_json(baseline)
     cassette.metadata.model = "sk-hidden"
     cassette.events[0].args = {"nested": [{"password": "hidden"}]}
@@ -140,7 +143,7 @@ def test_doctor_reports_multiple_locations_without_values(tmp_path: Path) -> Non
     assert "hidden" not in result.output
 
 
-def test_doctor_pii_is_a_warning(tmp_path: Path) -> None:
+def test_doctor_pii_is_a_warning(baseline: str, tmp_path: Path) -> None:
     cassette = load_json(baseline)
     values = ["person@example.org", "123-45-6789", "+1 (415) 555-0100"]
     cassette.events[0].args = {"contact": values}
@@ -154,7 +157,7 @@ def test_doctor_pii_is_a_warning(tmp_path: Path) -> None:
 
 
 def test_doctor_custom_patterns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    baseline: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     path = Path("evaltrace.yaml")
@@ -174,7 +177,9 @@ def test_doctor_custom_patterns(
 
 
 @pytest.fixture
-def suite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def suite(
+    baseline: str, candidate: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
     monkeypatch.chdir(tmp_path)
     for folder in ("old", "new"):
         Path(folder).mkdir()
@@ -208,7 +213,7 @@ def test_run_pass_and_weighted_cost(suite: list[str]) -> None:
         cost_delta_pct=pytest.approx(1),
     )
     assert [row["filename"] for row in data["results"]] == ["large.json", "small.json"]
-    assert data["results"][1]["report"]["arg_diffs"][0]["path"] == "/city"
+    assert data["results"][1]["report"]["arg_diffs"][0]["path"] == "/partition"
 
 
 def test_run_failing_policy_still_writes_json(suite: list[str]) -> None:
@@ -232,7 +237,9 @@ def test_run_failing_policy_still_writes_json(suite: list[str]) -> None:
     assert "Cost" in data["results"][1]["report"]["failures"][0]
 
 
-def test_run_missing_both_directions_and_policy_failure(suite: list[str]) -> None:
+def test_run_missing_both_directions_and_policy_failure(
+    baseline: str, candidate: str, suite: list[str]
+) -> None:
     save_json(load_json(baseline), "old/removed.json")
     save_json(load_json(candidate), "new/extra.json")
     Path("evaltrace.yaml").write_text("max_cost_increase_pct: 0\n")
@@ -276,7 +283,7 @@ def test_run_empty_or_invalid_input(tmp_path: Path) -> None:
 
 
 def test_diff_json_pass_and_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    baseline: str, candidate: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     args = ["diff", baseline, candidate, "--format", "json"]
@@ -291,14 +298,14 @@ def test_diff_json_pass_and_failure(
 
 
 def test_stats_single_directory_and_loop_scope(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    baseline: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     cassette = load_json(baseline)
     cassette.metadata.total_tokens = 100
     save_json(cassette, "cases/first.json")
     single = runner.invoke(app, ["stats", "cases/first.json"])
-    assert single.exit_code == 0 and "1x find_room" in single.output
+    assert single.exit_code == 0 and "1x read_index" in single.output
     assert "Average latency: 100.00 ms" in single.output
     cassette.events *= 2
     cassette.events.append(
@@ -312,11 +319,11 @@ def test_stats_single_directory_and_loop_scope(
         "Total tokens: 200" in result.output
         and "Total cost: $0.020000" in result.output
     )
-    assert result.output.index("3x find_room") < result.output.index("1x book")
+    assert result.output.index("3x read_index") < result.output.index("1x book")
     assert "Loop hotspots\n  None" in result.output
     Path("evaltrace.yaml").write_text("max_loops: 1\n")
     assert (
-        "2x find_room  (second.json)" in runner.invoke(app, ["stats", "cases"]).output
+        "2x read_index  (second.json)" in runner.invoke(app, ["stats", "cases"]).output
     )
 
 
@@ -327,9 +334,11 @@ def test_stats_no_events(tmp_path: Path) -> None:
     assert result.exit_code == 0 and "Average latency: 0.00 ms" in result.output
 
 
-def test_inspect_timeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_inspect_timeline(
+    repeated: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(tmp_path)
-    cassette = load_json(samples / "regression.json")
+    cassette = load_json(repeated)
     first, second, third = cassette.events
     first.latency_ms = 0
     second.latency_ms = 50
@@ -339,21 +348,21 @@ def test_inspect_timeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     }
     third.error = "failed for jane@example.org"
     cassette.metadata.total_tokens = 12
-    save_json(cassette, "demo.json")
-    result = runner.invoke(app, ["inspect", "demo.json"])
+    save_json(cassette, "session.json")
+    result = runner.invoke(app, ["inspect", "session.json"])
     assert result.exit_code == 0, result.output
     assert result.output.count("LOOP ×3") == 3
-    assert "#01  find_room" in result.output and "#03" in result.output
+    assert "#01  read_index" in result.output and "#03" in result.output
     assert "░" * 20 in result.output and "█" * 20 in result.output
     assert "█" * 10 + "░" * 10 in result.output
     assert "12 tokens" in result.output and "8 tokens · $0.004000" in result.output
     assert "ERROR" in result.output and "[REDACTED]" in result.output
     assert "end-marker" not in result.output and "\x1b" not in result.output
-    full = runner.invoke(app, ["inspect", "demo.json", "--full"])
+    full = runner.invoke(app, ["inspect", "session.json", "--full"])
     assert "end-marker" in full.output and "jane@example.org" not in full.output
 
 
-def test_inspect_terminal_color(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_inspect_terminal_color(baseline: str, monkeypatch: pytest.MonkeyPatch) -> None:
     terminal = SimpleNamespace(isatty=lambda: True)
     monkeypatch.setattr("evaltrace.cli.sys", SimpleNamespace(stdout=terminal))
     monkeypatch.delenv("NO_COLOR", raising=False)
@@ -365,7 +374,7 @@ def test_inspect_terminal_color(monkeypatch: pytest.MonkeyPatch) -> None:
     assert plain.exit_code == 0 and "\x1b[" not in plain.output
 
 
-def test_inspect_zero_and_empty(tmp_path: Path) -> None:
+def test_inspect_zero_and_empty(baseline: str, tmp_path: Path) -> None:
     path = tmp_path / "empty.json"
     path.write_text("{}")
     assert "0 calls" in runner.invoke(app, ["inspect", str(path)]).output
@@ -376,7 +385,7 @@ def test_inspect_zero_and_empty(tmp_path: Path) -> None:
 
 
 def test_redact_output_and_stdout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    baseline: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     path = Path("raw.json")
@@ -420,7 +429,7 @@ def test_redact_output_and_stdout(
 
 
 def test_redact_in_place_and_conflicts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    baseline: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     Path("evaltrace.yaml").write_text("custom_redaction_patterns: ['acct-[0-9]+']")
@@ -446,17 +455,21 @@ def test_redact_in_place_and_conflicts(
     assert path.read_text() == '{"token":"do-not-print"}'
 
 
-@pytest.mark.parametrize(
-    "args", [["inspect"], ["redact"], ["diff", "--watch", baseline]]
-)
-def test_missing_cassette(args: list[str], tmp_path: Path) -> None:
+@pytest.mark.parametrize("args", [["inspect"], ["redact"], ["diff", "--watch"]])
+def test_missing_cassette(baseline: str, args: list[str], tmp_path: Path) -> None:
+    if "--watch" in args:
+        args = [*args, baseline]
     result = runner.invoke(app, [*args, str(tmp_path / "missing.json")])
     assert result.exit_code == 2
     assert "Cannot" in result.output and "Traceback" not in result.output
 
 
 def test_diff_watch_recovers_and_stops(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    baseline: str,
+    candidate: str,
+    repeated: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     save_json(load_json(baseline), "left.json")
@@ -467,7 +480,7 @@ def test_diff_watch_recovers_and_stops(
             lambda: None,
             lambda: Path("right.json").write_text("{"),
             lambda: save_json(load_json(baseline), "right.json"),
-            lambda: save_json(load_json(samples / "regression.json"), "left.json"),
+            lambda: save_json(load_json(repeated), "left.json"),
         ]
     )
 
@@ -491,7 +504,7 @@ def test_diff_watch_recovers_and_stops(
     assert "Waiting for valid" in result.output and "\x1b" not in result.output
 
 
-def test_cli_jsonl_roundtrip_and_mermaid(tmp_path: Path) -> None:
+def test_cli_jsonl_roundtrip_and_mermaid(baseline: str, tmp_path: Path) -> None:
     log = tmp_path / "calls.jsonl"
     trace = tmp_path / "cassette.json"
     for fmt, path in [("jsonl", log), ("mermaid", tmp_path / "trace.mmd")]:
@@ -502,13 +515,13 @@ def test_cli_jsonl_roundtrip_and_mermaid(tmp_path: Path) -> None:
         assert saved.exit_code == 0 and not saved.output
         assert path.read_text() == stdout.output
     assert stdout.output.startswith("sequenceDiagram\n")
-    assert json.loads(log.read_text())["tool_name"] == "find_room"
+    assert json.loads(log.read_text())["tool_name"] == "read_index"
     result = runner.invoke(app, ["import", str(log), "--output", str(trace)])
     assert result.exit_code == 0, result.output
     assert load_json(trace) == load_json(baseline)
 
 
-def test_cli_merge(tmp_path: Path) -> None:
+def test_cli_merge(baseline: str, candidate: str, tmp_path: Path) -> None:
     output = tmp_path / "nested" / "merged.json"
     result = runner.invoke(
         app, ["merge", baseline, candidate, baseline, "--output", str(output)]
@@ -516,12 +529,14 @@ def test_cli_merge(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "290.00 ms" in result.output
     merged = load_json(output)
-    assert [e.args["city"] for e in merged.events] == ["Lisbon", "Porto", "Lisbon"]
+    assert [e.args["partition"] for e in merged.events] == ["alpha", "beta", "alpha"]
     assert merged.metadata.total_cost_usd == pytest.approx(0.031)
     assert merged.total_latency_ms == 290
 
 
-def test_cli_conversion_errors_preserve_destination(tmp_path: Path) -> None:
+def test_cli_conversion_errors_preserve_destination(
+    baseline: str, tmp_path: Path
+) -> None:
     bad = tmp_path / "bad.jsonl"
     bad.write_text('{"tool_name":"ok"}\n{"token":"never-print"}')
     output = tmp_path / "existing"
@@ -570,3 +585,84 @@ def test_bash_completion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert "█" not in installed.output
     script = tmp_path / ".bash_completions" / "evaltrace.sh"
     assert script.read_text().strip() == shown.output.strip()
+
+
+def test_project_init_preserves_user_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+
+    monkeypatch.chdir(tmp_path)
+    root = Path("new workspace")
+    result = runner.invoke(app, ["init", "--project", str(root)])
+    assert result.exit_code == 0, result.output
+    policy = root / "evaltrace.yaml"
+    workflow = root / ".github/workflows/evaltrace.yml"
+    keep = root / "cassettes/.gitkeep"
+    assert load_policy(policy) == Policy()
+    assert list(keep.parent.iterdir()) == [keep] and keep.read_bytes() == b""
+    config = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
+    assert config["on"] == ["pull_request"]
+    check = config["jobs"]["check"]["steps"][-1]["run"]
+    assert "evaltrace doctor" in check and "evaltrace diff" in check
+    assert "examples/" not in check and "booking" not in check
+    policy.write_text("max_loops: 7\n")
+    workflow.write_text("custom workflow")
+    keep.unlink()
+    monkeypatch.chdir(root)
+    for _ in range(2):
+        assert runner.invoke(app, ["init", "--project"]).exit_code == 0
+    assert Path("cassettes/.gitkeep").exists()
+    assert load_policy().max_loops == 7
+    assert Path(".github/workflows/evaltrace.yml").read_text() == "custom workflow"
+
+
+def test_script_record_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    script = Path("custom agent.py")
+    script.write_text("""
+import asyncio
+import sys
+from pathlib import Path
+from evaltrace.recorder import trace
+
+@trace
+async def transform(payload, request_id):
+    with Path("live").open("a") as f:
+        f.write("called")
+    return [payload, False, None]
+
+if __name__ == "__main__":
+    assert sys.argv[1] == "--custom"
+    print(asyncio.run(transform({"a/b": [{"x~y": 12}]}, sys.argv[2])))
+    sys.exit(0)
+""")
+    path = "nested/path with spaces.json"
+    args = [path, str(script), "--", "--custom", "first"]
+    recorded = runner.invoke(app, ["record", *args])
+    assert recorded.exit_code == 0, recorded.output
+    (event,) = load_json(path).events
+    assert event.tool_name == "transform"
+    assert event.args == {"payload": {"a/b": [{"x~y": 12}]}, "request_id": "first"}
+    replayed = runner.invoke(app, ["replay", *args])
+    assert replayed.exit_code == 0 and replayed.output == recorded.output
+    args[-1] = "second"
+    assert runner.invoke(app, ["replay", *args]).exit_code == 1
+    assert runner.invoke(app, ["replay", "--mode", "fuzzy", *args]).exit_code == 0
+    script.write_text("raise SystemExit(0)")
+    assert runner.invoke(app, ["replay", *args]).exit_code == 1
+    assert Path("live").read_text() == "called"
+
+
+def test_script_invalid_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("agent.py").write_text("raise AssertionError()")
+    for args in (
+        ["record", "agent.py", "agent.py"],
+        ["record", ".", "agent.py"],
+        ["record", "out.json", "absent.py"],
+        ["replay", "absent.json", "agent.py"],
+    ):
+        assert runner.invoke(app, args).exit_code == 2
+    assert not Path("out.json").exists()
+    assert Path("agent.py").read_text() == "raise AssertionError()"

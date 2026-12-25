@@ -104,7 +104,8 @@ Prefix each subcommand with `evaltrace`. Invalid CLI arguments generally exit wi
 | Command | Purpose | CI Exit Code |
 | --- | --- | --- |
 | `evaltrace` · `version` | Show help or the installed version | `0` |
-| `init` | Create a starter policy | `0` created · `1` exists or cannot write |
+| `init` · `init --project` | Create a policy or scaffold a repository | `0` success · `1` setup failed or plain init found a policy |
+| `record` · `replay` | Run a Python script with traced tools | `0` success · `1` mismatch · `2` input error · script failures propagate |
 | `doctor` | Validate schema and scan for leaks | `0` clean or PII warning · `1` secret or validation/read error |
 | `redact` | Mask credentials and personal data | `0` success · `2` error |
 | `inspect` · `stats` | Inspect calls or summarize usage | `0` success · `2` error |
@@ -128,11 +129,32 @@ evaltrace --help
 evaltrace --no-banner --help
 ```
 
-Run `init` in a fresh directory. The repository already includes [evaltrace.yaml](evaltrace.yaml), and `init` refuses to overwrite it.
+**Set up your own repository.** Run `evaltrace init --project` in its root, or pass a target directory. The command creates missing files and preserves existing ones. Plain `evaltrace init` only creates `evaltrace.yaml` and exits 1 if it exists.
 
 ```bash
-(cd "$(mktemp -d)" && evaltrace init)
+evaltrace init --project ./my-agent
 ```
+
+```text
+my-agent/
+├── evaltrace.yaml
+├── cassettes/.gitkeep
+└── .github/workflows/evaltrace.yml
+```
+
+The generated PR workflow checks top-level `cassettes/*.json` files with `doctor`, compares matching names against the base branch, and flags removed recordings. It accepts an empty directory. Review and redact traces before committing them.
+
+**Record and replay a Python script.** From the project root, point both commands at your own script containing `@trace` tools. Run these commands from the updated source installation. The published 1.0.0 package predates these CLI additions.
+
+```bash
+evaltrace record cassettes/run.json agent.py
+evaltrace replay cassettes/run.json agent.py
+evaltrace replay --mode fuzzy cassettes/run.json agent.py
+```
+
+Append `--` followed by any script arguments to each command. Recording replaces the specified cassette. Replay defaults to `--mode strict`. Both commands execute the script, including untraced code. Only decorated calls receive saved responses during replay.
+
+**Check and clean a cassette.** The following commands use the sample data in the EvalTrace checkout.
 
 ```bash
 evaltrace doctor examples/cassettes/baseline.json

@@ -17,5 +17,12 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -e '.[dev]'
       - run: pytest
-      - name: Compare sample booking cassettes
-        run: evaltrace diff examples/cassettes/baseline.json examples/cassettes/candidate.json --policy evaltrace.yaml
+      - name: Check a standalone project
+        run: |
+          cd "$(mktemp -d)"
+          evaltrace init --project
+          echo '{"tool_name":"check","args":{},"result":true}' > calls.jsonl
+          evaltrace import calls.jsonl --output cassettes/check.json
+          evaltrace export cassettes/check.json --format jsonl --output exported.jsonl
+          evaltrace import exported.jsonl --output restored.json
+          evaltrace diff cassettes/check.json restored.json --policy evaltrace.yaml
