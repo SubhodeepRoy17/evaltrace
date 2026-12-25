@@ -475,18 +475,9 @@ This comparison exits **1** because the sample cost rose 10%. Supply `total_cost
 
 ## CI/CD
 
-### GitHub Actions · batch check
+### GitHub Actions · compare files or directories
 
-After checkout, installation, and candidate generation, add this step to your job. The input directories must already exist. The shell propagates the policy exit code.
-
-```yaml
-- name: Compare agent scenarios
-  run: evaltrace run suite/baseline suite/candidate --policy evaltrace.yaml --format markdown >> "$GITHUB_STEP_SUMMARY"
-```
-
-### GitHub Actions · single-pair PR comments
-
-Save as `.github/workflows/evaltrace.yml`. This workflow compares the checked-in examples. For your agent, point `baseline` at a reviewed recording and generate `candidate` in a preceding step. The action compares existing files.
+Save this as `.github/workflows/evaltrace.yml` in your repository. Check in the baseline and either commit the candidate or generate it in a step before the comparison.
 
 ```yaml
 name: EvalTrace
@@ -500,17 +491,25 @@ jobs:
   compare:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: SubhodeepRoy17/evaltrace@35a3f719d1d301f7eb7339b25de0792117623335
+      - uses: actions/checkout@v6
+      - uses: SubhodeepRoy17/evaltrace@main
         id: evaltrace
         with:
-          baseline: examples/cassettes/baseline.json
-          candidate: examples/cassettes/candidate.json
-          policy: evaltrace.yaml
-          github_token: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.token || '' }}
+          baseline_dir: cassettes/baseline
+          candidate_dir: cassettes/candidate
+          policy_path: evaltrace.yaml
+          evaltrace_version: 'latest'
+          comment_on_pr: 'true'
+          fail_on_regression: 'true'
 ```
 
-The [composite action](action.yml) writes Markdown to the job summary and exposes the report path as `steps.evaltrace.outputs.report`. With a writable `github_token` input or `GITHUB_TOKEN` environment variable, it creates or updates a PR comment before enforcing the policy. The snippet skips comments on fork PRs. Make the `compare` check required to block merges on failure.
+All six inputs are optional. The snippet shows their defaults. For a single comparison, set both path inputs to JSON files. Two directories select `evaltrace run`, and two files select `evaltrace diff`. A missing default policy uses built-in settings.
+
+**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. Set `evaltrace_version: '1.0.0'` to pin the CLI installed from PyPI independently.
+
+The [action](action.yml) writes a Markdown job summary and updates one bot comment on same-repository PRs. Fork PRs and jobs without comment permissions still get the summary. Set `comment_on_pr: 'false'` to skip comments and omit the write permission.
+
+The outputs are `steps.evaltrace.outputs.report` (runner file path) and `steps.evaltrace.outputs.status` (`0` pass or `1` regression). Set `fail_on_regression: 'false'` for advisory reports. Missing inputs, mixed path types, and invalid policies still fail the job.
 
 <details>
 <summary>Example PR comment · sample booking run</summary>
