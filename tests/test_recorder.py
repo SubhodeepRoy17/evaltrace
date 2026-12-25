@@ -159,3 +159,64 @@ def test_write_error_does_not_mask_tool_failure(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="tool failed") as caught, record(tmp_path):
         fail()
     assert "Could not save cassette" in caught.value.__notes__[0]
+
+
+def test_fuzzy_policy_paths_are_scoped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evaltrace.replayer import CassetteMismatchError, replay
+
+    monkeypatch.chdir(tmp_path)
+    Path("evaltrace.yaml").write_text(
+        "ignore_fields: [args.payload.audit.nonce, metadata.request_id]\n"
+    )
+    live = []
+
+    @trace
+    def fetch(payload: dict, metadata: dict) -> int:
+        live.append(1)
+        return 7
+
+    with record("calls.json"):
+        fetch({"audit": {"nonce": "A"}, "nonce": 1}, {"request_id": 1})
+    with replay("calls.json", mode="fuzzy", volatile_keys=()):
+        assert fetch({"audit": {"nonce": "B"}, "nonce": 1}, {"request_id": 2}) == 7
+    with pytest.raises(CassetteMismatchError), replay("calls.json", mode="fuzzy"):
+        fetch({"audit": {"nonce": "B"}, "nonce": 2}, {"request_id": 2})
+    with pytest.raises(CassetteMismatchError), replay("calls.json"):
+        fetch({"audit": {"nonce": "B"}, "nonce": 1}, {"request_id": 1})
+    assert live == [1]
+
+
+def test_custom_redaction_across_record_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evaltrace.recorder import redact
+    from evaltrace.replayer import replay
+
+    monkeypatch.chdir(tmp_path)
+    Path("evaltrace.yaml").write_text(
+        r"custom_redaction_patterns: ['corp-\d+', 'org_[A-Z]+']"
+    )
+    assert redact("corp-123 sk-test org_DEV") == "[REDACTED] [REDACTED] [REDACTED]"
+
+    @trace
+    def fetch(account: str) -> list[dict[str, str]]:
+        return [{"detail": "user corp-123", "org_DEV": account}]
+
+    @trace
+    def fail() -> None:
+        raise ValueError("org_DEV denied")
+
+    with record("calls.json", metadata={"model": "corp-123", "prompt_hash": "org_DEV"}):
+        assert fetch("corp-123")[0]["org_DEV"] == "corp-123"
+        with pytest.raises(ValueError, match="org_DEV"):
+            fail()
+    contents = Path("calls.json").read_text()
+    assert "corp-123" not in contents and "org_DEV" not in contents
+    with replay("calls.json"):
+        assert fetch("corp-789") == [
+            {"detail": "user [REDACTED]", "[REDACTED]": "[REDACTED]"}
+        ]
+        with pytest.raises(ValueError, match=r"\[REDACTED\] denied"):
+            fail()

@@ -3,3 +3,7 @@ fail_on_missing_tool: true
 max_cost_increase_pct: 20.0
 # Maximum occurrences of the same tool and arguments across the candidate.
 max_loops: 2
+# Argument paths, e.g. [args.timestamp, metadata.request_id]
+ignore_fields: []
+# Python regexes, e.g. ['internal-[A-Z0-9]{12}']
+custom_redaction_patterns: []

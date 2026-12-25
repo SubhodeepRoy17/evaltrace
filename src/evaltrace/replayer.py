@@ -11,6 +11,7 @@ from typing import Literal
 
 from pydantic import JsonValue
 
+from .policy import Policy, filter_args, project_policy
 from .schema import Cassette, ToolCallEvent, load_json
 
 _DEFAULT_VOLATILE = frozenset({"timestamp", "uuid", "request_id"})
@@ -43,21 +44,12 @@ class CassetteMismatchError(Exception):
     """A call differs from the cassette, is missing, or is unexpected."""
 
 
-def _canonical(value: JsonValue, ignored: frozenset[str]) -> str:
-    def filtered(item: JsonValue) -> JsonValue:
-        if isinstance(item, dict):
-            return {k: filtered(v) for k, v in item.items() if k not in ignored}
-        if isinstance(item, list):
-            return [filtered(v) for v in item]
-        return item
-
-    return json.dumps(
-        filtered(value) if ignored else value, sort_keys=True, allow_nan=False
-    )
+def _canonical(args: dict[str, JsonValue]) -> str:
+    return json.dumps(args, sort_keys=True, allow_nan=False)
 
 
 def _describe(event: ToolCallEvent) -> str:
-    return f"tool_name={event.tool_name!r}, args={_canonical(event.args, frozenset())}"
+    return f"tool_name={event.tool_name!r}, args={_canonical(event.args)}"
 
 
 def _recorded_exception(error: str) -> Exception:
@@ -77,19 +69,27 @@ def _recorded_exception(error: str) -> Exception:
 
 
 class _Replayer:
-    def __init__(self, cassette: Cassette, fuzzy: bool, ignored: frozenset[str]):
-        self.remaining = deque(cassette.events)
+    def __init__(
+        self, cassette: Cassette, fuzzy: bool, ignored: frozenset[str], policy: Policy
+    ):
+        self.patterns = policy.patterns
+        self.paths = policy.ignore_fields if fuzzy else []
+        self.remaining = deque(
+            event.model_copy(
+                update={"args": filter_args(event.args, self.paths, ignored)}
+            )
+            if fuzzy
+            else event
+            for event in cassette.events
+        )
         self.fuzzy = fuzzy
         self.ignored = ignored
         self.mismatched = False
 
     def call(self, tool_name: str, args: dict[str, JsonValue]) -> JsonValue:
-        actual = _canonical(args, self.ignored)
+        actual = _canonical(filter_args(args, self.paths, self.ignored))
         for index, event in enumerate(self.remaining):
-            if (
-                event.tool_name == tool_name
-                and _canonical(event.args, self.ignored) == actual
-            ):
+            if event.tool_name == tool_name and _canonical(event.args) == actual:
                 # Consume even failed calls. Repeated fuzzy matches use recording order.
                 del self.remaining[index]
                 if event.error is not None:
@@ -108,7 +108,7 @@ class _Replayer:
                 )
             expected = _describe(candidate)
         raise CassetteMismatchError(
-            f"Expected {expected}\nActual tool_name={tool_name!r}, args={_canonical(args, frozenset())}"
+            f"Expected {expected}\nActual tool_name={tool_name!r}, args={actual}"
         )
 
 
@@ -123,12 +123,15 @@ def replay(
     mode: Literal["strict", "fuzzy"] = "strict",
     *,
     volatile_keys: Iterable[str] = _DEFAULT_VOLATILE,
+    policy: Policy | None = None,
 ) -> Iterator[None]:
     """Replay all calls once. Fuzzy mode ignores volatile keys at any depth."""
     if mode not in ("strict", "fuzzy"):
         raise ValueError("mode must be 'strict' or 'fuzzy'")
     ignored = frozenset(volatile_keys) if mode == "fuzzy" else frozenset()
-    player = _Replayer(load_json(path), mode == "fuzzy", ignored)
+    player = _Replayer(
+        load_json(path), mode == "fuzzy", ignored, policy or project_policy()
+    )
     token = _active_replay.set(player)
     try:
         yield

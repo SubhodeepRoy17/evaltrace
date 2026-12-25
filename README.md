@@ -182,7 +182,7 @@ report = diff_cassettes(baseline, candidate, policy=load_policy("evaltrace.yaml"
 print(format_terminal(report))
 ```
 
-- `record(path, metadata=None)` yields a `Cassette` and saves it on exit. `replay(path, mode="strict", *, volatile_keys=...)` loads it for playback.
+- `record(path, metadata=None, *, policy=None)` yields a `Cassette` and saves it on exit. `replay(path, mode="strict", *, volatile_keys=..., policy=None)` loads it for playback.
 - `load_json(path)` and `save_json(cassette, path)` read and write version `"1.0"` cassettes. The top-level fields are `version`, `metadata`, and `events`.
 - Metadata accepts `model`, `prompt_hash`, `timestamp`, `total_tokens`, and `total_cost_usd`. Supply usage and cost yourself. Both default to zero.
 - Each event has `id`, `tool_name`, `args`, `result`, `error`, `latency_ms`, and `timestamp`. Replay restores supported built-in exceptions and uses `RuntimeError` for unknown types.
@@ -232,6 +232,8 @@ fail_on_new_tool: true
 fail_on_missing_tool: true
 max_cost_increase_pct: 20.0
 max_loops: 2
+ignore_fields: []
+custom_redaction_patterns: []
 ```
 
 <details>
@@ -243,6 +245,31 @@ max_loops: 2
 | `fail_on_missing_tool` | A baseline tool name disappears entirely and this check is enabled. |
 | `max_cost_increase_pct` | Total cost grows by more than the limit. Any positive cost above a zero baseline fails. |
 | `max_loops` | The same tool and arguments occur more than this many times, even with intervening calls. The default allows two and fails on the third. |
+
+### Dynamic arguments and custom secrets
+
+```yaml
+ignore_fields:
+  - args.timestamp
+  - metadata.request_id
+  - args.items.trace_id
+custom_redaction_patterns:
+  - 'corp-[A-Z0-9]{12}'
+  - 'employee-\d+'
+```
+
+Paths are relative to the tool arguments, with an optional `args.` prefix.
+For example, `metadata.request_id` selects a field in the tool's `metadata`
+argument. Lists apply the remaining path to every element. Diff and fuzzy replay
+ignore those fields without changing the saved cassette. Calls differing only in
+ignored fields count toward the same loop. Strict replay keeps checking them.
+Fuzzy replay also applies its existing `volatile_keys` setting.
+
+Recording, replay, the MCP proxy, and `doctor` read `evaltrace.yaml` from the
+working directory. Use single-quoted Python regular expressions in YAML.
+Recording replaces matching text with `[REDACTED]` alongside the built-in masks.
+Use the same patterns for replay. Run `evaltrace doctor` on older cassettes to
+detect unmasked matches. Ignoring a field does not redact its contents.
 
 Use `--policy PATH` to select a different YAML file. Partial files inherit the remaining defaults. For example, to allow new tools and tighten the cost limit, save this as `review.yaml`.
 
@@ -325,7 +352,7 @@ Generated with `--format markdown` from the [baseline](examples/cassettes/baseli
 These ideas are open for discussion.
 
 - Add cassette migration tools for future schema versions.
-- Support project-specific redaction patterns.
+- Add a preview of which argument paths a policy ignores.
 - Compare multiple scenarios in one CI report.
 
 ## Contributing

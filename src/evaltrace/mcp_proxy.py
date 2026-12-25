@@ -13,6 +13,7 @@ from threading import Thread
 from time import perf_counter_ns
 from typing import Any, BinaryIO
 
+from .policy import project_policy
 from .recorder import redact
 from .schema import Cassette, ToolCallEvent, load_json, save_json
 
@@ -38,6 +39,11 @@ class _Session:
     def __init__(
         self, record_path: str | Path | None, replay_path: str | Path | None
     ) -> None:
+        self.patterns = (
+            project_policy().patterns
+            if record_path is not None or replay_path is not None
+            else ()
+        )
         self.recording = Cassette() if record_path is not None else None
         self.pending: dict[str | int, tuple[ToolCallEvent, int]] = {}
         self.remaining = (
@@ -56,7 +62,7 @@ class _Session:
         if not isinstance(params, dict):
             params = {}
         name = params.get("name")
-        args = redact(params.get("arguments", {}))
+        args = redact(params.get("arguments", {}), patterns=self.patterns)
         if (
             not isinstance(name, str)
             or not isinstance(args, dict)
@@ -115,9 +121,9 @@ class _Session:
         event, start = pending
         event.latency_ms = (perf_counter_ns() - start) / 1_000_000
         if "error" in message:
-            event.error = json.dumps(redact(message["error"]))
+            event.error = json.dumps(redact(message["error"], patterns=self.patterns))
         else:
-            event.result = redact(message["result"])
+            event.result = redact(message["result"], patterns=self.patterns)
 
 
 def _pump(process: subprocess.Popen[bytes], session: _Session) -> None:

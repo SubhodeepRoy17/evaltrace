@@ -148,3 +148,23 @@ def test_doctor_pii_is_a_warning(tmp_path: Path) -> None:
     for kind in ("email", "SSN", "phone"):
         assert f"potential PII ({kind})" in result.output
     assert all(value not in result.output for value in values)
+
+
+def test_doctor_custom_patterns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = Path("evaltrace.yaml")
+    path.write_text(r"custom_redaction_patterns: ['employee-\d+']")
+    cassette = load_json(baseline)
+    cassette.events[0].result = [{"message": "hello employee-1234"}]
+    save_json(cassette, "leak.json")
+    result = runner.invoke(app, ["doctor", "leak.json"])
+    assert result.exit_code == 1
+    assert (
+        "$.events[0].result" in result.output and "employee-1234" not in result.output
+    )
+    assert runner.invoke(app, ["doctor", baseline]).exit_code == 0
+    path.write_text("custom_redaction_patterns: ['[invalid']")
+    result = runner.invoke(app, ["doctor", baseline])
+    assert result.exit_code == 1 and "evaltrace.yaml" in result.output

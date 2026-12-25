@@ -114,3 +114,49 @@ def test_cost_threshold_and_zero_baseline() -> None:
     zero = diff_cassettes(run(), old)
     assert not zero.passed and zero.cost_delta_pct is None
     assert diff_cassettes(old, run()).cost_delta_pct == -100
+
+
+def test_ignored_paths_are_scoped_and_preserve_inputs() -> None:
+    old = run(
+        call(
+            "fetch",
+            metadata={"request_id": "a"},
+            timestamp=1,
+            rows=[{"id": 1, "value": 10}],
+            other={"id": "a"},
+        )
+    )
+    new = run(
+        call(
+            "fetch",
+            metadata={"request_id": "b"},
+            timestamp=2,
+            rows=[{"id": 2, "value": 10}],
+            other={"id": "b"},
+        )
+    )
+    original = new.model_dump()
+    policy = Policy(
+        ignore_fields=["metadata.request_id", "args.timestamp", "args.rows.id"]
+    )
+    report = diff_cassettes(old, new, policy)
+    assert [change.path for change in report.arg_diffs] == ["/other/id"]
+    assert new.model_dump() == original
+    assert len(diff_cassettes(old, new).arg_diffs) == 4
+
+
+def test_ignored_values_do_not_reorder_matches_and_loops_still_count() -> None:
+    a, b, c = [call("fetch", nonce=n) for n in range(3)]
+    policy = Policy(ignore_fields=["args.nonce"])
+    report = diff_cassettes(run(a, b), run(b, a, c), policy)
+    assert not report.reordered_calls and not report.arg_diffs
+    assert not report.passed
+    assert report.loops_detected[0].count == 3
+    assert all(call.failed for call in report.candidate_timeline)
+
+
+def test_invalid_policy_paths_and_patterns() -> None:
+    with pytest.raises(ValidationError):
+        Policy(ignore_fields=["args..timestamp"])
+    with pytest.raises(ValidationError):
+        Policy(custom_redaction_patterns=["[broken"])

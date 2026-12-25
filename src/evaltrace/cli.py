@@ -12,6 +12,7 @@ from .banner import print_banner
 from .diff import Policy, diff_cassettes, load_policy
 from .formatters import format_github_markdown, format_html, format_terminal
 from .mcp_proxy import run_proxy
+from .policy import project_policy
 from .schema import load_json
 
 app = typer.Typer(rich_markup_mode=None)
@@ -108,7 +109,7 @@ def proxy(
         raise typer.BadParameter("Choose only one of --record and --replay.")
     try:
         status = run_proxy(command, record_path=record, replay_path=replay)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         typer.echo(f"Cannot run proxy: {exc}", err=True)
         raise typer.Exit(2) from exc
     raise typer.Exit(status)
@@ -135,7 +136,9 @@ _PII = {
 }
 
 
-def _scan(value: JsonValue, path: str = "$") -> Iterator[tuple[str, str]]:
+def _scan(
+    value: JsonValue, patterns: tuple[re.Pattern[str], ...], path: str = "$"
+) -> Iterator[tuple[str, str]]:
     """Use positions for arbitrary JSON keys so diagnostics never expose key text."""
     if isinstance(value, dict):
         for index, (key, item) in enumerate(value.items()):
@@ -145,16 +148,18 @@ def _scan(value: JsonValue, path: str = "$") -> Iterator[tuple[str, str]]:
                 or re.fullmatch(r"\$\.events\[\d+\]", path)
                 else f"{path}[field {index + 1}]"
             )
-            yield from _scan(key, f"{field} (key)")
+            yield from _scan(key, patterns, f"{field} (key)")
             if _CREDENTIAL_FIELD.search(key) and item not in (None, "", "[REDACTED]"):
                 yield "secret", field
             else:
-                yield from _scan(item, field)
+                yield from _scan(item, patterns, field)
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            yield from _scan(item, f"{path}[{index}]")
+            yield from _scan(item, patterns, f"{path}[{index}]")
     elif isinstance(value, str):
-        if _CREDENTIAL.search(value):
+        if _CREDENTIAL.search(value) or any(
+            pattern.search(value) for pattern in patterns
+        ):
             yield "secret", path
         for kind, pattern in _PII.items():
             if pattern.search(value):
@@ -177,6 +182,15 @@ def doctor(cassette_path: Path) -> None:
         typer.echo(f"Cannot read cassette: {exc.strerror}", err=True)
         raise typer.Exit(1) from exc
 
+    try:
+        patterns = project_policy().patterns
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        typer.echo(
+            "Cannot validate evaltrace.yaml. Check policy fields and redaction patterns.",
+            err=True,
+        )
+        raise typer.Exit(1) from exc
+
     events = cassette.events
     typer.echo(f"Events: {len(events)}")
     typer.echo(f"Unique tools: {len({event.tool_name for event in events})}")
@@ -185,7 +199,7 @@ def doctor(cassette_path: Path) -> None:
 
     secrets = 0
     warnings = 0
-    for kind, path in _scan(cassette.model_dump(mode="json")):
+    for kind, path in _scan(cassette.model_dump(mode="json"), patterns):
         if kind == "secret":
             secrets += 1
             typer.echo(f"Potential unredacted secret at {path}")

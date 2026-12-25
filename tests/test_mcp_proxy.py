@@ -96,3 +96,21 @@ def test_record_replay_out_of_order_and_mismatch(tmp_path: Path) -> None:
     assert by_id["next"]["error"] == live[-2]["error"]
     assert by_id[12]["error"]["code"] == -32000
     assert by_id[0] == live[0] and by_id["list"] == live[2]
+
+
+def test_proxy_custom_redaction(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("evaltrace.yaml").write_text(
+        "custom_redaction_patterns: ['acct-[0-9]+', 'bad input']"
+    )
+    path = tmp_path / "calls.json"
+    log = tmp_path / "server.log"
+    data = _SETUP + call(1, "echo", account="acct-123") + call(2, "fail")
+    proxy(log, data, "--record-path", path)
+    assert log.read_bytes() == data
+    echo, fail = load_json(path).events
+    assert echo.args["account"] == "[REDACTED]"
+    assert json.loads(fail.error)["message"] == "[REDACTED]"
+    replies = proxy(log, data, "--replay-path", path)
+    assert log.read_bytes() == _SETUP
+    assert any(m.get("id") == 1 and m.get("result") == echo.result for m in replies)

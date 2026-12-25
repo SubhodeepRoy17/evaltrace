@@ -4,30 +4,16 @@ import json
 from collections import Counter, defaultdict, deque
 from decimal import Decimal
 from math import fsum
-from pathlib import Path
 from typing import Iterator, Literal
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from .policy import Policy as Policy, filter_args, load_policy as load_policy
 from .schema import Cassette, ToolCallEvent
 
 
 class _Model(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
-
-
-class Policy(_Model):
-    fail_on_new_tool: bool = True
-    fail_on_missing_tool: bool = True
-    max_cost_increase_pct: float = Field(default=20.0, ge=0)
-    max_loops: int = Field(default=2, ge=0)
-
-
-def load_policy(path: str | Path = "evaltrace.yaml") -> Policy:
-    """Load a flat YAML policy. An empty file uses all defaults."""
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    return Policy.model_validate({} if data is None else data)
 
 
 class CallMatch(_Model):
@@ -153,7 +139,18 @@ def diff_cassettes(
 ) -> DiffReport:
     """Compare calls using zero-based positions. Load YAML separately with load_policy()."""
     policy = policy or Policy()
-    old, new = baseline.events, candidate.events
+
+    def normalized(cassette: Cassette) -> list[ToolCallEvent]:
+        if not policy.ignore_fields:
+            return cassette.events
+        return [
+            event.model_copy(
+                update={"args": filter_args(event.args, policy.ignore_fields)}
+            )
+            for event in cassette.events
+        ]
+
+    old, new = normalized(baseline), normalized(candidate)
     matches = _match(old, new)
     matched_old = sorted(matches.values())
     used = set(matched_old)
