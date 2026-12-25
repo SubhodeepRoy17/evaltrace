@@ -667,3 +667,99 @@ def test_script_invalid_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert runner.invoke(app, args).exit_code == 2
     assert not Path("out.json").exists()
     assert Path("agent.py").read_text() == "raise AssertionError()"
+
+
+def test_compare_many_ranks_passing_candidates_first(
+    baseline: str, repeated: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    cheap = load_json(repeated)
+    cheap.metadata.total_cost_usd = 0.001
+    save_json(cheap, "loop.json")
+    for name, cost, latency in [
+        ("fast", 0.011, 10),
+        ("slow", 0.009, 90),
+        ("z", 0.009, 50),
+        ("a", 0.009, 50),
+    ]:
+        run = load_json(baseline)
+        run.metadata.total_cost_usd = cost
+        run.events[0].latency_ms = latency
+        save_json(run, f"{name}.json")
+
+    files = ["loop.json", "fast.json", "slow.json", "z.json", "a.json"]
+    args = ["compare-many", baseline, *files]
+    terminal = runner.invoke(app, args)
+    assert terminal.exit_code == 1, terminal.output
+    assert terminal.output.count("BEST") == 1
+    assert "1 BEST  a.json" in terminal.output
+    assert "$0.009000" in terminal.output and "-10.00%" in terminal.output
+    result = runner.invoke(app, [*args, "--format", "json"])
+    assert result.exit_code == 1
+    data = json.loads(result.output)
+    assert data["passed"] is False and data["best_candidate"] == "a.json"
+    rows = data["results"]
+    assert [row["candidate"] for row in rows] == [
+        "a.json",
+        "z.json",
+        "slow.json",
+        "fast.json",
+        "loop.json",
+    ]
+    assert rows[0]["passed"] and rows[0]["cost_delta_pct"] == -10
+    assert rows[-1]["total_latency_ms"] == 300
+    assert rows[-1]["total_cost_usd"] == 0.001
+    assert rows[-1]["loop_count"] == 1 and not rows[-1]["passed"]
+    assert "Loop:" in rows[-1]["failures"][0]
+
+
+def test_compare_many_markdown_and_policy(
+    baseline: str, candidate: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    run = load_json(candidate)
+    run.metadata.model = "version|<2>"
+    save_json(run, "new.json")
+    args = ["compare-many", baseline, "new.json", baseline, "--format", "markdown"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert result.output.startswith("## EvalTrace leaderboard — PASS")
+    assert f"| **1 BEST** | {baseline} |" in result.output
+    assert "version&#124;&lt;2&gt;" in result.output
+    assert "| PASS | $0.011000 | +10.00% | 90.00 | 0 |" in result.output
+    Path("strict.yaml").write_text("max_cost_increase_pct: 5\n")
+    failed = runner.invoke(
+        app, [*args, "--policy", "strict.yaml", "--output", "rank.md"]
+    )
+    assert failed.exit_code == 1 and not failed.output
+    assert "| FAIL | $0.011000" in Path("rank.md").read_text(encoding="utf-8")
+
+
+def test_compare_many_no_winner_and_zero_baseline(
+    baseline: str, candidate: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    free = load_json(baseline)
+    free.metadata.total_cost_usd = 0
+    save_json(free, "free.json")
+    args = ["compare-many", "free.json", baseline, candidate]
+    for fmt in ("terminal", "markdown"):
+        result = runner.invoke(app, [*args, "--format", fmt])
+        assert result.exit_code == 1
+        assert "BEST" not in result.output and "from zero" in result.output
+    result = runner.invoke(app, [*args, "--format", "json"])
+    assert result.exit_code == 1
+    data = json.loads(result.output)
+    assert data["best_candidate"] is None
+    assert all(row["cost_delta_pct"] is None for row in data["results"])
+
+
+def test_compare_many_input_errors(baseline: str, tmp_path: Path) -> None:
+    bad = tmp_path / "invalid.json"
+    bad.write_text('{"unexpected": "private"}')
+    for paths in ([], [str(bad)], [str(tmp_path / "missing.json")]):
+        result = runner.invoke(
+            app, ["compare-many", baseline, *paths, "--format", "json"]
+        )
+        assert result.exit_code == 2
+        assert "private" not in result.output

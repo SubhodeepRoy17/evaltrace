@@ -10,7 +10,7 @@ from .diff import ArgDiff, DiffReport, TimelineCall, normalized_events
 from .policy import Policy
 from .privacy import sanitize
 from .schema import Cassette, ToolCallEvent
-from .suite import SuiteReport, UsageStats
+from .suite import Leaderboard, SuiteReport, UsageStats
 
 
 def _percent(delta: float | None) -> str:
@@ -196,7 +196,7 @@ def format_html(report: DiffReport) -> str:
 </main></body></html>"""
 
 
-def format_json(report: DiffReport | SuiteReport) -> str:
+def format_json(report: DiffReport | SuiteReport | Leaderboard) -> str:
     return report.model_dump_json(indent=2)
 
 
@@ -217,38 +217,89 @@ def _suite_tables(report: SuiteReport) -> list[list[list[str]]]:
     return [totals, cases]
 
 
-def format_suite_terminal(report: SuiteReport) -> str:
-    lines = ["EvalTrace suite | " + ("PASS" if report.passed else "FAIL")]
-    for table in _suite_tables(report):
-        widths = [max(map(len, column)) for column in zip(*table)]
-        lines.append("")
-        for i, row in enumerate(table):
-            lines.append(
-                "  ".join(
-                    cell.ljust(width) for cell, width in zip(row, widths)
-                ).rstrip()
-            )
-            if i == 0:
-                lines.append("  ".join("-" * width for width in widths))
+def _terminal_table(table: list[list[str]]) -> str:
+    widths = [max(map(len, column)) for column in zip(*table, strict=True)]
+    lines = [
+        "  ".join(
+            cell.ljust(width) for cell, width in zip(row, widths, strict=True)
+        ).rstrip()
+        for row in table
+    ]
+    lines.insert(1, "  ".join("-" * width for width in widths))
     return "\n".join(lines)
+
+
+def _markdown_table(table: list[list[str]], *, highlight_first: bool = False) -> str:
+    lines = []
+    for i, row in enumerate(table):
+        cells = [
+            escape(cell).replace("|", "&#124;").replace("\n", " ").replace("\r", " ")
+            for cell in row
+        ]
+        if highlight_first and i == 1:
+            cells[0] = f"**{cells[0]}**"
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.insert(1, "|" + " --- |" * len(table[0]))
+    return "\n".join(lines)
+
+
+def format_suite_terminal(report: SuiteReport) -> str:
+    title = "EvalTrace suite | " + ("PASS" if report.passed else "FAIL")
+    return "\n\n".join([title, *map(_terminal_table, _suite_tables(report))])
 
 
 def format_suite_markdown(report: SuiteReport) -> str:
-    lines = ["## EvalTrace suite — " + ("PASS" if report.passed else "FAIL")]
-    for table in _suite_tables(report):
-        lines.append("")
-        for i, row in enumerate(table):
-            cells = [
-                escape(cell)
-                .replace("|", "&#124;")
-                .replace("\n", " ")
-                .replace("\r", " ")
-                for cell in row
+    title = "## EvalTrace suite — " + ("PASS" if report.passed else "FAIL")
+    return "\n\n".join([title, *map(_markdown_table, _suite_tables(report))])
+
+
+def _leaderboard_table(report: Leaderboard) -> list[list[str]]:
+    def label(text: str) -> str:
+        return text if text.isprintable() else json.dumps(text)[1:-1]
+
+    table = [
+        [
+            "Rank",
+            "Candidate",
+            "Model",
+            "Status",
+            "Cost (USD)",
+            "Cost delta",
+            "Latency (ms)",
+            "Loops",
+        ]
+    ]
+    for rank, row in enumerate(report.results, 1):
+        table.append(
+            [
+                "1 BEST" if rank == 1 and row.passed else str(rank),
+                label(row.candidate),
+                label(row.model) or "—",
+                "PASS" if row.passed else "FAIL",
+                f"${row.total_cost_usd:.6f}",
+                _percent(row.cost_delta_pct),
+                f"{row.total_latency_ms:.2f}",
+                str(row.loop_count),
             ]
-            lines.append("| " + " | ".join(cells) + " |")
-            if i == 0:
-                lines.append("|" + " --- |" * len(row))
-    return "\n".join(lines)
+        )
+    return table
+
+
+def format_leaderboard_terminal(report: Leaderboard) -> str:
+    title = "EvalTrace leaderboard | " + ("PASS" if report.passed else "FAIL")
+    return title + "\n\n" + _terminal_table(_leaderboard_table(report))
+
+
+def format_leaderboard_markdown(report: Leaderboard) -> str:
+    title = "## EvalTrace leaderboard — " + ("PASS" if report.passed else "FAIL")
+    return (
+        title
+        + "\n\n"
+        + _markdown_table(
+            _leaderboard_table(report),
+            highlight_first=report.best_candidate is not None,
+        )
+    )
 
 
 def format_suite_html(report: SuiteReport) -> str:

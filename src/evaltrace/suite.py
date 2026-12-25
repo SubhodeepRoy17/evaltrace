@@ -138,3 +138,58 @@ def collect_stats(path: Path, policy: Policy) -> UsageStats:
         tools=tools.most_common(10),
         hotspots=sorted(hotspots, key=lambda row: -row[2]),
     )
+
+
+class RankedCandidate(_Model):
+    candidate: str
+    model: str
+    passed: bool
+    total_cost_usd: float
+    cost_delta_pct: float | None
+    total_latency_ms: float
+    loop_count: int
+    failures: list[str]
+
+
+class Leaderboard(_Model):
+    baseline: str
+    passed: bool
+    best_candidate: str | None
+    results: list[RankedCandidate]
+
+
+def compare_many(baseline: Path, candidates: list[Path], policy: Policy) -> Leaderboard:
+    """Rank by policy, cost, latency, then path without retaining full traces."""
+    if not candidates:
+        raise ValueError("Provide at least one candidate cassette")
+    reference = _load(baseline)
+    rows = []
+    for path in candidates:
+        candidate = _load(path)
+        report = diff_cassettes(reference, candidate, policy)
+        rows.append(
+            RankedCandidate(
+                candidate=str(path),
+                model=candidate.metadata.model,
+                passed=report.passed,
+                total_cost_usd=candidate.metadata.total_cost_usd,
+                cost_delta_pct=report.cost_delta_pct,
+                total_latency_ms=candidate.total_latency_ms,
+                loop_count=len(report.loops_detected),
+                failures=report.failures,
+            )
+        )
+    rows.sort(
+        key=lambda row: (
+            not row.passed,
+            row.total_cost_usd,
+            row.total_latency_ms,
+            row.candidate,
+        )
+    )
+    return Leaderboard(
+        baseline=str(baseline),
+        passed=all(row.passed for row in rows),
+        best_candidate=rows[0].candidate if rows[0].passed else None,
+        results=rows,
+    )

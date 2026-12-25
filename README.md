@@ -177,6 +177,7 @@ Prefix each subcommand with `evaltrace`. Invalid CLI arguments generally exit wi
 | `merge` | Combine recordings in order | `0` success · `2` error |
 | `diff` | Compare a baseline and candidate | `0` pass · `1` policy failure · `2` error |
 | `diff --watch` | Refresh a terminal report on save | `0` on Ctrl+C · `2` startup error |
+| `compare-many` | Rank runs against one baseline | `0` all pass · `1` any failure · `2` error |
 | `run` | Compare directories by filename | `0` pass · `1` failure or missing pair · `2` error |
 | `proxy` | Forward, record, or replay MCP calls | Server exit status or `0` on HTTP client EOF · `2` setup error |
 | `import` · `export` | Convert JSONL or generate Mermaid | `0` success · `2` error |
@@ -307,6 +308,24 @@ evaltrace run suite/baseline suite/candidate --format json --output suite.json
 ```
 
 Both `diff` and `run` support `--format terminal` (default), `markdown`, `html`, and `json`. Omit `--output` to print to stdout. Reports are written even on policy failure. The suite compares top-level `.json` files and calculates the cost delta across matched pairs. Two empty directories are an input error.
+
+### Rank runs against one baseline
+
+Use `compare-many` to compare model or prompt revisions for the same scenario. It reads saved cassettes without executing tools. Try it from the updated source checkout.
+
+```bash
+runs=examples/cassettes
+evaltrace compare-many "$runs/baseline.json" "$runs/candidate.json" "$runs/regression.json"
+```
+
+| Rank | Candidate | Model | Status | Cost (USD) | Cost delta | Latency (ms) | Loops |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| **1 BEST** | examples/cassettes/candidate.json | mock | PASS | $0.011000 | +10.00% | 90.00 | 0 |
+| 2 | examples/cassettes/regression.json | mock | FAIL | $0.010000 | +0.00% | 300.00 | 1 |
+
+The cheaper run fails the loop check, so the command exits 1. Passing runs rank first, ordered by lowest recorded cost, then lowest summed tool latency, then path. If all fail, no run gets the **BEST** label. Loops count distinct repeated call patterns that exceed the policy limit.
+
+Use `--format markdown` for a PR or `--format json` for ranked `results`, failure reasons, and `best_candidate` (`null` when none pass). Add `--output PATH` to save the report or `--policy PATH` to select a policy.
 
 ### Zero-Code MCP Proxy
 

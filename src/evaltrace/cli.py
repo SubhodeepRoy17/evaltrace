@@ -25,6 +25,8 @@ from .formatters import (
     format_html,
     format_inspect,
     format_json,
+    format_leaderboard_markdown,
+    format_leaderboard_terminal,
     format_stats,
     format_suite_html,
     format_suite_markdown,
@@ -38,7 +40,7 @@ from .project import initialize
 from .recorder import record
 from .replayer import CassetteMismatchError, InjectedFault, replay
 from .schema import load_json
-from .suite import collect_stats, compare_suite
+from .suite import collect_stats, compare_many, compare_suite
 
 app = typer.Typer(rich_markup_mode=None, add_completion=True)
 
@@ -230,6 +232,40 @@ def run(
         OutputFormat.markdown: format_suite_markdown,
         OutputFormat.html: format_suite_html,
         OutputFormat.json: format_json,
+    }[format]
+    _write_report(render(report), output, report.passed)
+
+
+class LeaderboardFormat(str, Enum):
+    terminal = "terminal"
+    markdown = "markdown"
+    json = "json"
+
+
+@app.command("compare-many")
+def compare_many_command(
+    baseline: Path,
+    candidates: list[Path] = typer.Argument(..., help="Candidate cassette files."),
+    policy: Path | None = typer.Option(
+        None, "--policy", help="Defaults to evaltrace.yaml if present."
+    ),
+    format: LeaderboardFormat = typer.Option(LeaderboardFormat.terminal, "--format"),
+    output: Path | None = typer.Option(
+        None, "--output", help="Write the report to a file instead of stdout."
+    ),
+) -> None:
+    """Rank candidates against one baseline by policy, cost, and latency."""
+    try:
+        report = compare_many(
+            baseline, candidates, load_policy(policy) if policy else project_policy()
+        )
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        typer.echo(f"Cannot compare candidates: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    render = {
+        LeaderboardFormat.terminal: format_leaderboard_terminal,
+        LeaderboardFormat.markdown: format_leaderboard_markdown,
+        LeaderboardFormat.json: format_json,
     }[format]
     _write_report(render(report), output, report.passed)
 
