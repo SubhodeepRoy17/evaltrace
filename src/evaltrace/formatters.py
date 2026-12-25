@@ -1,8 +1,11 @@
-"""Plain text and GitHub renderers for cassette comparisons."""
+"""Plain text, HTML, and GitHub renderers for cassette comparisons."""
 
 import json
 
-from .diff import DiffReport
+from html import escape
+from itertools import zip_longest
+
+from .diff import ArgDiff, DiffReport, TimelineCall
 
 
 def _percent(delta: float | None) -> str:
@@ -83,3 +86,106 @@ def format_github_markdown(report: DiffReport) -> str:
         if collapse:
             lines.extend(["", "</details>"])
     return "\n".join(lines)
+
+
+_STYLE = """
+:root{color-scheme:dark;--line:#303948;--muted:#a8b6ca;--accent:#69e2ce;--bad:#ff9caa}
+*{box-sizing:border-box}
+body{margin:0;background:#0d1119;color:#edf2fa;font:15px/1.55 system-ui,sans-serif}
+main{max-width:1040px;margin:auto;padding:4vw 4vw 64px}
+header,table,details{background:#151c28;border:1px solid var(--line);border-radius:14px}
+header{padding:clamp(16px,3vw,32px);background:linear-gradient(115deg,#1c2a3d,#151c28)}
+h1,h2,p,dl,dd,ul{margin:0}
+h1{display:flex;align-items:center;gap:14px;font-size:clamp(22px,4vw,32px);letter-spacing:-.04em}
+h2{margin:30px 0 12px;font-size:19px}
+.badge,small{display:inline-block;border-radius:6px;padding:3px 8px;font-size:12px;letter-spacing:.04em}
+.badge{background:#143f39;color:var(--accent);border:1px solid currentColor}
+p,dt,th,time{color:var(--muted)}
+p{margin-top:10px}
+dl,.pair{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+dl{border-top:1px solid var(--line);margin-top:22px;padding-top:18px}
+dt,th,.pair b{font-size:12px;text-transform:uppercase;letter-spacing:.08em}
+dd{font-size:clamp(16px,3vw,26px);font-weight:600;font-variant-numeric:tabular-nums}
+table{width:100%;table-layout:fixed;border-spacing:0;overflow:hidden;text-align:left}
+td,th,summary,.pair,li{padding:14px 18px;overflow-wrap:anywhere}
+td{vertical-align:top;border-top:1px solid var(--line)}
+td+td,th+th{border-left:1px solid var(--line)}
+code,pre,time{font:14px/1.5 ui-monospace,monospace}
+code{font-weight:bold}
+i{font-style:normal;color:var(--accent);margin-right:10px}
+time{display:block;margin-top:4px}
+small{background:#27354b;color:#bad5ff;margin:6px 5px 0 0}
+.failure{background:#3a202e;color:var(--bad);box-shadow:inset 3px 0 var(--bad)}
+ul{padding:0;list-style:none}
+li,details{margin-bottom:8px;border-radius:8px}
+summary{cursor:pointer}
+summary:hover,summary:focus-visible{color:var(--accent)}
+.pair{grid-template-columns:repeat(2,minmax(0,1fr));border-top:1px solid var(--line)}
+.pair b{color:var(--muted)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
+@media(max-width:540px){td,th,summary,.pair{padding:10px}.pair{grid-template-columns:1fr}}
+"""
+
+
+def _cell(call: TimelineCall | None, number: int) -> str:
+    if call is None:
+        return "<td>—</td>"
+    style = ' class="failure"' if call.failed else ""
+    labels = "".join(f"<small>{escape(label)}</small>" for label in call.labels)
+    return (
+        f"<td{style}><i>#{number}</i><code>{escape(call.tool_name)}</code>"
+        f"<time>{call.latency_ms:,.2f} ms</time>{labels}</td>"
+    )
+
+
+def _argument_html(diff: ArgDiff) -> str:
+    def value(data: object, missing: bool) -> str:
+        if missing:
+            return "<em>Missing</em>"
+        return escape(
+            json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True), quote=False
+        )
+
+    return f"""<details>
+<summary><code>{escape(diff.tool_name)}</code> · #{diff.baseline_index + 1} → #{diff.candidate_index + 1}
+ · {escape(diff.path)} <small>{diff.change}</small></summary>
+<div class="pair">
+<div><b>Baseline</b><pre>{value(diff.before, diff.change == "added")}</pre></div>
+<div><b>Candidate</b><pre>{value(diff.after, diff.change == "removed")}</pre></div>
+</div></details>"""
+
+
+def format_html(report: DiffReport) -> str:
+    """Render an offline report with native expandable argument changes."""
+    status = "PASS" if report.passed else "FAIL"
+    badge = "badge" if report.passed else "badge failure"
+    failures = ""
+    if report.failures:
+        items = "".join(
+            f'<li class="failure">{escape(reason)}</li>' for reason in report.failures
+        )
+        failures = f"<h2>Policy failures</h2><ul>{items}</ul>"
+    old, new = report.baseline_timeline, report.candidate_timeline
+    rows = "".join(
+        f"<tr>{_cell(left, number)}{_cell(right, number)}</tr>"
+        for number, (left, right) in enumerate(zip_longest(old, new), 1)
+    )
+    arguments = "".join(map(_argument_html, report.arg_diffs))
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EvalTrace · {status}</title><style>{_STYLE}</style></head>
+<body><main>
+<header><h1>EvalTrace <span class="{badge}">{status}</span></h1>
+<p>{escape(report.summary)}</p>
+<dl><div><dt>Cost delta</dt><dd>{_percent(report.cost_delta_pct)}</dd></div>
+<div><dt>Latency delta</dt><dd>{_percent(report.latency_delta_pct)}</dd></div>
+<div><dt>Loops</dt><dd>{len(report.loops_detected)}</dd></div></dl></header>
+{failures}
+<h2>Tool-call timeline</h2>
+<table><thead><tr><th scope="col">Baseline · {len(old)}</th>
+<th scope="col">Candidate · {len(new)}</th></tr></thead>
+<tbody>{rows or '<tr><td colspan="2">No tool calls recorded.</td></tr>'}</tbody></table>
+<h2>Argument diffs · {len(report.arg_diffs)}</h2>
+{arguments or "<p>No argument changes.</p>"}
+</main></body></html>"""

@@ -5,7 +5,7 @@ import typer
 import yaml
 
 from .diff import Policy, diff_cassettes, load_policy
-from .formatters import format_github_markdown, format_terminal
+from .formatters import format_github_markdown, format_html, format_terminal
 from .mcp_proxy import run_proxy
 from .schema import load_json
 
@@ -15,6 +15,7 @@ app = typer.Typer()
 class OutputFormat(str, Enum):
     terminal = "terminal"
     markdown = "markdown"
+    html = "html"
 
 
 @app.callback()
@@ -42,6 +43,9 @@ def diff(
     policy: Path | None = typer.Option(
         None, help="Defaults to evaltrace.yaml if present."
     ),
+    output: Path | None = typer.Option(
+        None, "--output", help="Write the report to a file instead of stdout."
+    ),
     format: OutputFormat = typer.Option(OutputFormat.terminal, "--format"),
 ) -> None:
     """Compare cassettes and exit 1 for policy violations."""
@@ -56,10 +60,20 @@ def diff(
     except (OSError, ValueError, yaml.YAMLError) as exc:
         typer.echo(f"Cannot compare cassettes: {exc}", err=True)
         raise typer.Exit(2) from exc
-    render = (
-        format_github_markdown if format == OutputFormat.markdown else format_terminal
-    )
-    typer.echo(render(report))
+    render = {
+        OutputFormat.terminal: format_terminal,
+        OutputFormat.markdown: format_github_markdown,
+        OutputFormat.html: format_html,
+    }[format]
+    content = render(report)
+    if output is None:
+        typer.echo(content)
+    else:
+        try:
+            output.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            typer.echo(f"Cannot write report: {exc}", err=True)
+            raise typer.Exit(2) from exc
     raise typer.Exit(0 if report.passed else 1)
 
 

@@ -51,6 +51,13 @@ class Loop(_Model):
     count: int
 
 
+class TimelineCall(_Model):
+    tool_name: str
+    latency_ms: float
+    labels: list[str]
+    failed: bool
+
+
 class DiffReport(_Model):
     passed: bool
     summary: str
@@ -62,6 +69,8 @@ class DiffReport(_Model):
     cost_delta_pct: float | None
     latency_delta_pct: float | None
     failures: list[str]
+    baseline_timeline: list[TimelineCall] = Field(default_factory=list)
+    candidate_timeline: list[TimelineCall] = Field(default_factory=list)
 
 
 def _canonical(args: dict[str, JsonValue]) -> str:
@@ -185,7 +194,53 @@ def diff_cassettes(
             f"Cost increased by {cost:g}% (limit {policy.max_cost_increase_pct:g}%)"
         )
 
+    loop_keys = {(loop.tool_name, _canonical(loop.args)) for loop in loops}
+
+    def timeline(
+        events: list[ToolCallEvent], *, candidate_side: bool
+    ) -> list[TimelineCall]:
+        changed = {
+            d.candidate_index if candidate_side else d.baseline_index for d in changes
+        }
+        moved = {
+            m.candidate_index if candidate_side else m.baseline_index for m in reordered
+        }
+        matched = matches.keys() if candidate_side else used
+        other_names = old_names if candidate_side else new_names
+        enforce = (
+            policy.fail_on_new_tool if candidate_side else policy.fail_on_missing_tool
+        )
+        calls = []
+        for index, event in enumerate(events):
+            labels = []
+            failed = False
+            if index not in matched:
+                labels.append("Added" if candidate_side else "Removed")
+                failed = enforce and event.tool_name not in other_names
+            if index in moved:
+                labels.append("Reordered")
+            if index in changed:
+                labels.append("Args changed")
+            if (
+                candidate_side
+                and loop_keys
+                and (event.tool_name, _canonical(event.args)) in loop_keys
+            ):
+                labels.append("Loop")
+                failed = True
+            calls.append(
+                TimelineCall(
+                    tool_name=event.tool_name,
+                    latency_ms=event.latency_ms,
+                    labels=labels,
+                    failed=failed,
+                )
+            )
+        return calls
+
     return DiffReport(
+        baseline_timeline=timeline(old, candidate_side=False),
+        candidate_timeline=timeline(new, candidate_side=True),
         passed=not failures,
         summary=(
             f"{len(added)} added, {len(removed)} removed, {len(reordered)} reordered, "
