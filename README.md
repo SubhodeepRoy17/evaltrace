@@ -330,14 +330,7 @@ These ideas are open for discussion.
 
 ## Contributing
 
-Start with the [development conventions](AGENTS.md). The package lives in [src/evaltrace](src/evaltrace), with [examples](examples) and [tests](tests) alongside it. Use strict Pydantic v2 models and keep replay tests independent of live services, clocks, and unseeded randomness.
-
-```bash
-python -m pip install -e '.[dev]'
-pytest
-```
-
-Include a regression test and the test results in your pull request.
+Read the [contributing guide](CONTRIBUTING.md) for local setup, tests, and how to add matchers or formatters. Please follow the [Code of Conduct](CODE_OF_CONDUCT.md) and [report vulnerabilities privately](SECURITY.md).
 
 ---
 

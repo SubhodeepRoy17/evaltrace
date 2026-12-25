@@ -1,0 +1,61 @@
+name: Bug report
+description: Report unexpected behavior with a reproducible example.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve EvalTrace. This issue will be public.
+        For credential leaks or suspected vulnerabilities, follow [SECURITY.md](https://github.com/SubhodeepRoy17/evaltrace/blob/main/SECURITY.md) instead.
+        Use synthetic data and remove secrets and personal information from all examples.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Recording
+        - Replay
+        - Diff or reports
+        - CLI or doctor
+        - MCP proxy
+        - pytest plugin
+        - GitHub Action
+        - Installation or other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: EvalTrace version or commit
+      description: Check with `python -m pip show evaltrace` or `git rev-parse --short HEAD`.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Python version and operating system
+      placeholder: "Python 3.12, Ubuntu 24.04 on WSL 2"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest command or test and any relevant policy settings.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Include the exit code and a short sanitized error message if available.
+    validations:
+      required: true
