@@ -8,12 +8,13 @@ import typer
 import yaml
 from pydantic import JsonValue, ValidationError
 
+from .banner import print_banner
 from .diff import Policy, diff_cassettes, load_policy
 from .formatters import format_github_markdown, format_html, format_terminal
 from .mcp_proxy import run_proxy
 from .schema import load_json
 
-app = typer.Typer()
+app = typer.Typer(rich_markup_mode=None)
 
 
 class OutputFormat(str, Enum):
@@ -22,9 +23,22 @@ class OutputFormat(str, Enum):
     html = "html"
 
 
-@app.callback()
-def main() -> None:
+@app.callback(invoke_without_command=True)
+def main(
+    ctx: typer.Context,
+    no_banner: bool = typer.Option(
+        False, "--no-banner", help="Hide the EvalTrace banner."
+    ),
+    show_help: bool = typer.Option(False, "--help", help="Show this message and exit."),
+) -> None:
     """Replay agent tool calls deterministically and detect regressions."""
+    # Handle root help here so --no-banner works in either option order.
+    help_requested = show_help or ctx.invoked_subcommand is None
+    if not no_banner and (help_requested or ctx.invoked_subcommand == "init"):
+        print_banner()
+    if help_requested:
+        typer.echo(ctx.get_help())
+        raise typer.Exit()
 
 
 @app.command()
