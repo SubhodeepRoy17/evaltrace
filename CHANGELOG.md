@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.1
+
+- Redact credentials and personal data consistently across reports, CLI diagnostics, replay errors, and MCP error responses.
+- Prevent phone detection from masking timestamps, numeric IDs, and metrics.
+- Report changes to matched tool results in every diff format. Set `fail_on_result_change: true` to fail CI on changes.
+- Add optional HMAC-SHA-256 credential checks with `EVALTRACE_FINGERPRINT_KEY` and document the privacy limits of sanitized matching and replayed results.
+- Pin EvalTrace in generated GitHub Actions workflows and the reusable action.
+- Expand regression tests for concurrent calls, large cassettes, MCP SDK and transport compatibility, Unicode, cross-platform paths, and terminal color handling.
+
 ## v1.2.0
 
 - Connect the stdio MCP proxy to HTTP and SSE servers with `--url`. Replay tool calls locally across transports.

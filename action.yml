@@ -14,9 +14,9 @@ inputs:
     required: false
     default: 'evaltrace.yaml'
   evaltrace_version:
-    description: Exact EvalTrace PyPI version (for example, 1.2.0). Set latest to opt into upgrades.
+    description: Exact EvalTrace PyPI version (for example, 1.2.1). Set latest to opt into upgrades.
     required: false
-    default: '1.2.0'
+    default: '1.2.1'
   comment_on_pr:
     description: Create or update a report comment on pull requests
     required: false

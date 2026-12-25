@@ -26,7 +26,7 @@
 
 </div>
 
-**New in [v1.2.0](CHANGELOG.md#v120)** · [HTTP/SSE proxy](#remote-http-and-sse-servers) · [Replay faults](#inject-a-replay-fault) · [Pre-commit checks](#check-staged-cassettes-with-pre-commit) · [Candidate rankings](#rank-runs-against-one-baseline)
+**New in [v1.2.1](CHANGELOG.md#v121)** · [Redaction and credential checks](#security--privacy-limitations) · [Tool result diffs](#diffing--regression-gates) · [Pinned CI installs](#cicd)
 
 ## Quickstart
 
@@ -91,11 +91,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@v1.2.0
+      - uses: SubhodeepRoy17/evaltrace@v1.2.1
         with:
           baseline_dir: cassettes/baseline.json
           candidate_dir: cassettes/candidate.json
-          evaltrace_version: '1.2.0'
+          evaltrace_version: '1.2.1'
           comment_on_pr: 'false'
 ```
 
@@ -202,7 +202,7 @@ my-agent/
 └── .github/workflows/evaltrace.yml
 ```
 
-The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.2.0`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
+The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.2.1`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
 
 The workflow checks top-level `cassettes/*.json` files with `doctor`, compares matching names against the base branch, and flags removed recordings. It accepts an empty directory. Review and redact traces before committing them.
 
@@ -251,7 +251,7 @@ Add these four lines to `.pre-commit-config.yaml`. If you already have a `repos:
 ```yaml
 repos:
   - repo: https://github.com/SubhodeepRoy17/evaltrace
-    rev: v1.2.0
+    rev: v1.2.1
     hooks: [{id: evaltrace-doctor}]
 ```
 
@@ -671,20 +671,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@v1.2.0
+      - uses: SubhodeepRoy17/evaltrace@v1.2.1
         id: evaltrace
         with:
           baseline_dir: cassettes/baseline
           candidate_dir: cassettes/candidate
           policy_path: evaltrace.yaml
-          evaltrace_version: '1.2.0'
+          evaltrace_version: '1.2.1'
           comment_on_pr: 'true'
           fail_on_regression: 'true'
 ```
 
 All six inputs are optional. For a single comparison, set both path inputs to JSON files. Two directories select `evaltrace run`, and two files select `evaltrace diff`. A missing default policy uses built-in settings.
 
-**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.2.0` action tag defaults to the latest CLI, so keep `evaltrace_version: '1.2.0'` explicit. The action in this checkout defaults to the package version. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
+**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.2.1` action defaults to EvalTrace `1.2.1`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
 
 The [action](action.yml) writes a Markdown job summary and updates one bot comment on same-repository PRs. Fork PRs and jobs without comment permissions still get the summary. Set `comment_on_pr: 'false'` to skip comments and omit the write permission.
 
