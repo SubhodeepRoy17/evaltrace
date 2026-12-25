@@ -5,7 +5,7 @@ from .recorder import record, trace, wrap_tools
 from .replayer import CassetteMismatchError, InjectedFault, RateLimitError, replay
 from .session import EvalTraceSession
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",

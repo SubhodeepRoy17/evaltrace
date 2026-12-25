@@ -26,6 +26,8 @@
 
 </div>
 
+**New in [v1.2.0](CHANGELOG.md#v120)** · [HTTP/SSE proxy](#remote-http-and-sse-servers) · [Replay faults](#inject-a-replay-fault) · [Pre-commit checks](#check-staged-cassettes-with-pre-commit) · [Candidate rankings](#rank-runs-against-one-baseline)
+
 ## Quickstart
 
 ### 1. Install in your repository
@@ -40,14 +42,10 @@ evaltrace init
 
 ### 2. Trace your tools
 
-Add `@trace` to the sync or async functions that call external services. Put your agent entry point inside the session. This runnable `agent.py` works with [EvalTrace 1.0.0 on PyPI](https://pypi.org/project/evaltrace/1.0.0/). Replace `process` with your own tool.
+Save this as `agent.py`. Replace `process` with your own sync or async tool. Only calls wrapped with `@trace` are recorded and replayed.
 
 ```python
-import os
-from contextlib import nullcontext
-
-from evaltrace.recorder import record, trace
-from evaltrace.replayer import replay
+from evaltrace import EvalTraceSession, trace
 
 
 @trace
@@ -56,21 +54,10 @@ def process(value: str) -> str:
     return value.strip()
 
 
-def session():
-    mode = os.getenv("EVALTRACE_MODE", "off")
-    if mode == "off":
-        return nullcontext()
-    if mode not in {"record", "replay"}:
-        raise ValueError("Expected record, replay, or off")
-    path = os.environ["EVALTRACE_CASSETTE"]
-    return record(path) if mode == "record" else replay(path)
-
-
-with session():
-    print(process(" input "))
+if __name__ == "__main__":
+    with EvalTraceSession():
+        print(process(" input "))
 ```
-
-The helper reads the environment for the published SDK. The [updated source SDK](#switch-sdk-modes-without-editing-your-agent) provides `EvalTraceSession()` for the same purpose.
 
 ### 3. Record, replay, and compare
 
@@ -92,7 +79,7 @@ Replay prints the saved result without printing `Running tool`. Untraced code st
 
 ### 4. Connect GitHub Actions
 
-Commit your reviewed cassettes and policy, then save this workflow as `.github/workflows/evaltrace.yml`. Alternatively, generate the candidate in a step before the comparison. The [v1.0.0 action](https://github.com/SubhodeepRoy17/evaltrace/blob/v1.0.0/action.yml) takes two file paths and writes a job summary.
+Commit your reviewed cassettes and policy, then save this workflow as `.github/workflows/evaltrace.yml`. Alternatively, generate the candidate in a step before the comparison. The [action](action.yml) accepts file paths in both directory inputs and writes a job summary.
 
 ```yaml
 name: EvalTrace
@@ -104,11 +91,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@v1.0.0
+      - uses: SubhodeepRoy17/evaltrace@v1.2.0
         with:
-          baseline: cassettes/baseline.json
-          candidate: cassettes/candidate.json
-          policy: evaltrace.yaml
+          baseline_dir: cassettes/baseline.json
+          candidate_dir: cassettes/candidate.json
+          evaltrace_version: '1.2.0'
+          comment_on_pr: 'false'
 ```
 
 A policy failure exits with code 1. Make the `compare` check required to block merges on regressions. See [CI/CD](#cicd) for the updated action’s directory inputs and PR comments.
@@ -117,7 +105,7 @@ A policy failure exits with code 1. Make the `compare` check required to block m
 
 ### Install from source
 
-Use this path to test unreleased SDK and CLI features from a checkout that includes them. The `dev` extra includes pytest.
+Run this from the EvalTrace checkout to test local changes. The `dev` extra includes pytest.
 
 ```bash
 python -m pip install -e '.[dev]'
@@ -125,7 +113,7 @@ python -m pip install -e '.[dev]'
 
 ### Switch SDK modes without editing your agent
 
-With the updated source installation, wrap an existing registry once and call tools through the returned dictionary. Save this as `agent.py` in your own project.
+Wrap an existing registry once and call tools through the returned dictionary. Save this as `agent.py` in your own project.
 
 ```python
 from evaltrace import EvalTraceSession, trace, wrap_tools
@@ -210,7 +198,7 @@ my-agent/
 
 The generated PR workflow checks top-level `cassettes/*.json` files with `doctor`, compares matching names against the base branch, and flags removed recordings. It accepts an empty directory. Review and redact traces before committing them.
 
-**Record and replay a Python script.** From the project root, point both commands at your own script containing `@trace` tools. Run these commands from the updated source installation. The published 1.0.0 package predates these CLI additions.
+**Record and replay a Python script.** From the project root, point both commands at your own script containing `@trace` tools. Leave `EVALTRACE_MODE` unset when the CLI controls the session.
 
 ```bash
 evaltrace record cassettes/run.json agent.py
@@ -219,14 +207,6 @@ evaltrace replay --mode fuzzy cassettes/run.json agent.py
 ```
 
 Append `--` followed by any script arguments to each command. Recording replaces the specified cassette. Replay defaults to `--mode strict`. Both commands execute the script, including untraced code. Only decorated calls receive saved responses during replay.
-
-**Inject a replay fault.** With the updated source installation, use both flags together to override the configured rules for one run. Replace `process` with a recorded tool name. An uncaught fault exits 1.
-
-```bash
-evaltrace replay cassettes/run.json agent.py --fault-tool process --fault-type timeout
-```
-
-Choose `timeout`, `rate_limit`, or `runtime_error`. The quick flags affect every matched call to that tool. Use [fault rules](#replay-fault-rules) for a specific occurrence or probability.
 
 **Check and clean a cassette.** The following commands use the sample data in the EvalTrace checkout.
 
@@ -240,6 +220,20 @@ evaltrace doctor clean.json
 
 `redact` prints JSON by default. Choose **either** `--output` for a copy **or** `--in-place` to replace the source. `doctor` and `redact` read the current directory’s policy when present. Only `redact` accepts a policy override here. Review the result before sharing it, even when `doctor` passes.
 
+### Inject a replay fault
+
+Use the Quickstart’s `agent.py` and recorded baseline. The following command simulates a timeout on every matched `process` call without running the tool or changing the cassette.
+
+```bash
+evaltrace replay cassettes/baseline.json agent.py --fault-tool process --fault-type timeout
+```
+
+```text
+Injected timeout for tool 'process' at call index 0
+```
+
+An uncaught fault exits 1. Supply both flags together. The pair replaces the policy’s fault rules for this run. Choose `timeout`, `rate_limit`, or `runtime_error`. For a specific occurrence or a repeatable probability, configure [seeded fault rules](#replay-fault-rules) and omit the flags.
+
 ### Check staged cassettes with pre-commit
 
 Add these four lines to `.pre-commit-config.yaml`. If you already have a `repos:` list, append just the repository entry.
@@ -247,13 +241,23 @@ Add these four lines to `.pre-commit-config.yaml`. If you already have a `repos:
 ```yaml
 repos:
   - repo: https://github.com/SubhodeepRoy17/evaltrace
-    rev: main
+    rev: v1.2.0
     hooks: [{id: evaltrace-doctor}]
 ```
 
-Run `python -m pip install pre-commit` and `pre-commit install` once in your repository with Python 3.11+. The hook is newer than `v1.1.0`. Pre-commit warns about `rev: main` because it caches the first checkout. For reproducible installs, replace `main` with a commit SHA or release tag containing the hook before installing.
+The [hook manifest](.pre-commit-hooks.yaml) registers `evaltrace-doctor`. Install it in your project using Python 3.11+ and check tracked cassettes once.
 
-The hook runs `evaltrace doctor --quiet` on staged JSON files under any `cassettes/` directory, including nested suites. Clean files produce no diagnostics. Schema errors, unreadable files, invalid policies, and suspected secrets block the commit. Potential personal information produces a warning. Run `pre-commit run evaltrace-doctor --all-files` to check tracked cassettes.
+```bash
+python -m pip install pre-commit
+pre-commit install
+pre-commit run evaltrace-doctor --all-files
+```
+
+On commit, the hook runs `evaltrace doctor --quiet --` with staged JSON paths under any `cassettes/` directory, including nested suites. Clean files produce no diagnostics. Schema errors, unreadable files, invalid policies, and suspected secrets block the commit. Potential personal information produces a warning. Run the same check manually on one or more files.
+
+```bash
+evaltrace doctor --quiet -- cassettes/baseline.json cassettes/candidate.json
+```
 
 ### Inspecting & Analyzing Traces
 
@@ -311,11 +315,14 @@ Both `diff` and `run` support `--format terminal` (default), `markdown`, `html`,
 
 ### Rank runs against one baseline
 
-Use `compare-many` to compare model or prompt revisions for the same scenario. It reads saved cassettes without executing tools. Try it from the updated source checkout.
+Use `compare-many` to compare model or prompt revisions for the same scenario. It reads saved cassettes without executing tools. Pass one baseline followed by one or more candidate paths. These examples use the EvalTrace checkout and intentionally exit 1 because one candidate fails.
 
 ```bash
 runs=examples/cassettes
-evaltrace compare-many "$runs/baseline.json" "$runs/candidate.json" "$runs/regression.json"
+files=("$runs/baseline.json" "$runs/candidate.json" "$runs/regression.json")
+evaltrace compare-many "${files[@]}"
+evaltrace compare-many "${files[@]}" --format markdown --output leaderboard.md
+evaltrace compare-many "${files[@]}" --format json --output leaderboard.json
 ```
 
 | Rank | Candidate | Model | Status | Cost (USD) | Cost delta | Latency (ms) | Loops |
@@ -339,9 +346,12 @@ evaltrace proxy -- python server.py
 
 Keep the `--` separator. All three modes launch the server. Replay answers `tools/call` locally in order and returns a JSON-RPC error on mismatch. Initialization, discovery, and notifications still reach the server. The last command forwards everything.
 
-**Remote HTTP and SSE servers.** With the updated source installation, keep the client on stdio and supply the server endpoint with `--url` in place of the subprocess command. Set `MCP_URL` to your HTTP or HTTPS endpoint.
+#### Remote HTTP and SSE servers
+
+Keep the MCP client on stdio and pass exactly one upstream target, either `--url` or a local server command. Replace the URL below with your HTTP or HTTPS endpoint. Choose one command per session. Use at most one of `--record` and `--replay`.
 
 ```bash
+MCP_URL=http://127.0.0.1:8000/mcp
 evaltrace proxy --url "$MCP_URL" --record cassettes/remote.json
 evaltrace proxy --url "$MCP_URL" --replay cassettes/remote.json
 evaltrace proxy --url "$MCP_URL"
@@ -349,7 +359,7 @@ evaltrace proxy --url "$MCP_URL"
 
 The proxy accepts JSON or SSE responses to HTTP POST requests and supports legacy SSE endpoint discovery during initialization. It processes one client request at a time, forwarding progress notifications while awaiting a reply. Servers that require concurrent client requests or background event delivery are outside this mode’s scope.
 
-Both transports use the same cassette format. During replay, `tools/call` requests and mismatches are answered locally. Other messages, including `initialize` and `tools/list`, still contact the remote server.
+Both transports use the same cassette format. During replay, `tools/call` requests are answered locally. A mismatch returns JSON-RPC error `-32000` without contacting the URL. Other messages, including `initialize` and `tools/list`, still contact the remote server.
 
 <details>
 <summary>Try record and replay with the included mock server</summary>
@@ -444,7 +454,7 @@ evaltrace --install-completion
 | When you need to… | Use |
 | --- | --- |
 | Reproduce tool responses and exceptions offline | [Strict or fuzzy replay](#replay-and-reports) for sync and async tools |
-| Capture a stdio server without changing its code | [MCP proxy](#zero-code-mcp-proxy) |
+| Capture a stdio or HTTP/SSE server without changing its code | [MCP proxy](#zero-code-mcp-proxy) |
 | Catch loops, tool changes, or cost increases | [Policy checks](#policy) on one pair or a batch |
 | Investigate a slow or repetitive run | [Timeline and usage statistics](#inspecting--analyzing-traces) |
 | Check a recording before sharing it | [Doctor and redaction](#setup--health-check) |
@@ -568,11 +578,15 @@ Call indexes start at zero for each tool and follow replay order, including in f
 In Python, pass dictionaries or `FaultRule` instances to replace the YAML rules. Pass `fault_rules=[]` to disable them. Each session resets its own random generator. The `seed` argument overrides `fault_seed`, which defaults to zero.
 
 ```python
-from evaltrace import FaultRule, replay
+from agent import process
+from evaltrace import FaultRule, RateLimitError, replay
 
-rule = FaultRule(tool_name="process", error_type="rate_limit", probability=0.25)
-with replay("cassettes/run.json", fault_rules=[rule], seed=42):
-    run_agent()  # Your agent calls its traced tools here.
+rule = FaultRule(tool_name="process", error_type="rate_limit", probability=0.5)
+with replay("cassettes/baseline.json", fault_rules=[rule], seed=1):
+    try:
+        process(" input ")
+    except RateLimitError:
+        print("Rate limit handled")
 ```
 
 Handle timeouts with `TimeoutError`, rate limits with `evaltrace.RateLimitError`, and runtime failures with `RuntimeError`. Catch `evaltrace.InjectedFault` to handle all simulated errors. Rules apply to Python replay, including the script CLI, SDK sessions, and pytest fixture. MCP proxy playback is separate.
@@ -626,7 +640,7 @@ This comparison exits **1** because the sample cost rose 10%. Supply `total_cost
 
 ### GitHub Actions · compare files or directories
 
-This interface requires the updated [action.yml](action.yml) on the referenced branch. For the published tag, use the [file comparison workflow](#4-connect-github-actions).
+For two individual files, use the [Quickstart workflow](#4-connect-github-actions).
 
 Save this as `.github/workflows/evaltrace.yml` in your repository. Check in the baseline and either commit the candidate or generate it in a step before the comparison.
 
@@ -643,7 +657,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@main
+      - uses: SubhodeepRoy17/evaltrace@v1.2.0
         id: evaltrace
         with:
           baseline_dir: cassettes/baseline
@@ -656,7 +670,7 @@ jobs:
 
 All six inputs are optional. The snippet shows their defaults. For a single comparison, set both path inputs to JSON files. Two directories select `evaltrace run`, and two files select `evaltrace diff`. A missing default policy uses built-in settings.
 
-**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. Set `evaltrace_version: '1.0.0'` to pin the CLI installed from PyPI independently.
+**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. Set `evaltrace_version: '1.2.0'` to pin the CLI installed from PyPI independently.
 
 The [action](action.yml) writes a Markdown job summary and updates one bot comment on same-repository PRs. Fork PRs and jobs without comment permissions still get the summary. Set `comment_on_pr: 'false'` to skip comments and omit the write permission.
 
