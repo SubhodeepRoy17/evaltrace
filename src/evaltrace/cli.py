@@ -1,8 +1,12 @@
+import re
+from collections.abc import Iterator
 from enum import Enum
+from math import fsum
 from pathlib import Path
 
 import typer
 import yaml
+from pydantic import JsonValue, ValidationError
 
 from .diff import Policy, diff_cassettes, load_policy
 from .formatters import format_github_markdown, format_html, format_terminal
@@ -94,3 +98,87 @@ def proxy(
         typer.echo(f"Cannot run proxy: {exc}", err=True)
         raise typer.Exit(2) from exc
     raise typer.Exit(status)
+
+
+_CREDENTIAL_FIELD = re.compile(
+    r"(?:^|[_-])(?:api[_-]?key|(?:access|refresh|auth|id)?[_-]?token|"
+    r"authorization|password|(?:client[_-]?)?secret|private[_-]?key)$",
+    re.I,
+)
+_CREDENTIAL = re.compile(
+    r"\b(?:sk-[\w-]+|gh[pousr]_[\w]+|github_pat_[\w]+|AKIA[A-Z0-9]{16}|"
+    r"eyJ[\w-]+\.[\w-]+\.[\w-]+|Bearer\s+[\w.~+/=-]+)|"
+    r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|"
+    r"""\b(?:api[_-]?key|(?:access|refresh|auth)?[_-]?token|password|secret)["']?\s*[:=]\s*["']?[\w.+/=-]+""",
+    re.I,
+)
+_PII = {
+    "email": re.compile(r"\b[\w.%+-]+@[\w.-]+\.[a-zA-Z]{2,}\b"),
+    "SSN": re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
+    "phone": re.compile(
+        r"(?<!\w)(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4}\b"
+    ),
+}
+
+
+def _scan(value: JsonValue, path: str = "$") -> Iterator[tuple[str, str]]:
+    """Use positions for arbitrary JSON keys so diagnostics never expose key text."""
+    if isinstance(value, dict):
+        for index, (key, item) in enumerate(value.items()):
+            field = (
+                f"{path}.{key}"
+                if path in ("$", "$.metadata")
+                or re.fullmatch(r"\$\.events\[\d+\]", path)
+                else f"{path}[field {index + 1}]"
+            )
+            yield from _scan(key, f"{field} (key)")
+            if _CREDENTIAL_FIELD.search(key) and item not in (None, "", "[REDACTED]"):
+                yield "secret", field
+            else:
+                yield from _scan(item, field)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _scan(item, f"{path}[{index}]")
+    elif isinstance(value, str):
+        if _CREDENTIAL.search(value):
+            yield "secret", path
+        for kind, pattern in _PII.items():
+            if pattern.search(value):
+                yield kind, path
+
+
+@app.command()
+def doctor(cassette_path: Path) -> None:
+    """Validate a cassette, summarize tool calls, and flag sensitive data."""
+    try:
+        cassette = load_json(cassette_path)
+    except ValidationError as exc:
+        # Pydantic's default messages can include raw input and user-supplied keys.
+        for error in exc.errors(
+            include_input=False, include_context=False, include_url=False
+        ):
+            typer.echo(f"Schema error: {error['type']}", err=True)
+        raise typer.Exit(1) from exc
+    except OSError as exc:
+        typer.echo(f"Cannot read cassette: {exc.strerror}", err=True)
+        raise typer.Exit(1) from exc
+
+    events = cassette.events
+    typer.echo(f"Events: {len(events)}")
+    typer.echo(f"Unique tools: {len({event.tool_name for event in events})}")
+    typer.echo(f"Total cost: ${cassette.metadata.total_cost_usd:.6f}")
+    typer.echo(f"Total latency: {fsum(event.latency_ms for event in events):.2f} ms")
+
+    secrets = 0
+    warnings = 0
+    for kind, path in _scan(cassette.model_dump(mode="json")):
+        if kind == "secret":
+            secrets += 1
+            typer.echo(f"Potential unredacted secret at {path}")
+        else:
+            warnings += 1
+            typer.echo(f"Warning: potential PII ({kind}) at {path}")
+    if secrets:
+        raise typer.Exit(1)
+    if not warnings:
+        typer.echo("No potential secrets or PII detected.")

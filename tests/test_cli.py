@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from evaltrace.cli import app
@@ -63,3 +64,87 @@ def test_proxy_forwards_server_flags(monkeypatch) -> None:
     args = ["proxy", "--replay", "calls.json", "--", "server", "--record", "--help"]
     assert runner.invoke(app, args).exit_code == 7
     assert runner.invoke(app, ["proxy", "--record", "out", *args[1:]]).exit_code == 2
+
+
+def test_doctor_stats_and_redaction(tmp_path: Path) -> None:
+    cassette = load_json(baseline)
+    cassette.events[0].args = {"api_key": "[REDACTED]", "log": "token=[REDACTED]"}
+    cassette.events *= 2
+    path = tmp_path / "safe.json"
+    save_json(cassette, path)
+    result = runner.invoke(app, ["doctor", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "Events: 2" in result.output
+    assert "Unique tools: 1" in result.output
+    assert "Total cost: $0.01" in result.output
+    assert "Total latency: 200.00 ms" in result.output
+    assert "No potential secrets or PII detected" in result.output
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        '{"events":',
+        '{"metadata":{"total_tokens":"sk-sensitive"}}',
+        '{"sk-sensitive":1}',
+    ],
+)
+def test_doctor_invalid_schema_hides_input(tmp_path: Path, data: str) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text(data)
+    result = runner.invoke(app, ["doctor", str(path)])
+    assert result.exit_code == 1
+    assert "Schema error" in result.output
+    assert "sk-sensitive" not in result.output
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        {"api_key": "private-value"},
+        {"access_token": "private-value"},
+        "Bearer private-value",
+        "sk-private-value",
+        "password=private-value",
+        {"sk-private-value": True},
+        "ghp_privatevalue",
+    ],
+)
+def test_doctor_nested_secrets(tmp_path: Path, secret: object) -> None:
+    cassette = load_json(baseline)
+    cassette.events[0].result = {"records": [{"credentials": secret}]}
+    path = tmp_path / "leak.json"
+    save_json(cassette, path)
+    original = path.read_bytes()
+    result = runner.invoke(app, ["doctor", str(path)])
+    assert result.exit_code == 1
+    assert "unredacted secret at $.events[0].result" in result.output
+    assert "private" not in result.output
+    assert path.read_bytes() == original
+
+
+def test_doctor_reports_multiple_locations_without_values(tmp_path: Path) -> None:
+    cassette = load_json(baseline)
+    cassette.metadata.model = "sk-hidden"
+    cassette.events[0].args = {"nested": [{"password": "hidden"}]}
+    cassette.events[0].error = "Failed with Bearer hidden"
+    path = tmp_path / "multiple.json"
+    save_json(cassette, path)
+    result = runner.invoke(app, ["doctor", str(path)])
+    assert result.exit_code == 1
+    for location in ("$.metadata.model", "$.events[0].args", "$.events[0].error"):
+        assert location in result.output
+    assert "hidden" not in result.output
+
+
+def test_doctor_pii_is_a_warning(tmp_path: Path) -> None:
+    cassette = load_json(baseline)
+    values = ["person@example.org", "123-45-6789", "+1 (415) 555-0100"]
+    cassette.events[0].args = {"contact": values}
+    path = tmp_path / "pii.json"
+    save_json(cassette, path)
+    result = runner.invoke(app, ["doctor", str(path)])
+    assert result.exit_code == 0
+    for kind in ("email", "SSN", "phone"):
+        assert f"potential PII ({kind})" in result.output
+    assert all(value not in result.output for value in values)
