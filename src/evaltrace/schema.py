@@ -1,6 +1,7 @@
 """Validated cassette format and JSON persistence."""
 
 from datetime import UTC, datetime
+from math import fsum
 from pathlib import Path
 from typing import Literal
 
@@ -37,6 +38,10 @@ class Cassette(_TraceModel):
     version: Literal["1.0"] = "1.0"
     metadata: CassetteMetadata = Field(default_factory=CassetteMetadata)
     events: list[ToolCallEvent] = Field(default_factory=list)
+
+    @property
+    def total_latency_ms(self) -> float:
+        return fsum(event.latency_ms for event in self.events)
 
 
 def save_json(cassette: Cassette, path: str | Path) -> None:

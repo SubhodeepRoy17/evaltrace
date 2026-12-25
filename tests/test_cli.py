@@ -488,3 +488,52 @@ def test_diff_watch_recovers_and_stops(
         and "2 removed" in result.output
     )
     assert "Waiting for valid" in result.output and "\x1b" not in result.output
+
+
+def test_cli_jsonl_roundtrip_and_mermaid(tmp_path: Path) -> None:
+    log = tmp_path / "calls.jsonl"
+    trace = tmp_path / "cassette.json"
+    for fmt, path in [("jsonl", log), ("mermaid", tmp_path / "trace.mmd")]:
+        args = ["export", baseline, "--format", fmt]
+        stdout = runner.invoke(app, args)
+        assert stdout.exit_code == 0, stdout.output
+        saved = runner.invoke(app, [*args, "--output", str(path)])
+        assert saved.exit_code == 0 and not saved.output
+        assert path.read_text() == stdout.output
+    assert stdout.output.startswith("sequenceDiagram\n")
+    assert json.loads(log.read_text())["tool_name"] == "find_room"
+    result = runner.invoke(app, ["import", str(log), "--output", str(trace)])
+    assert result.exit_code == 0, result.output
+    assert load_json(trace) == load_json(baseline)
+
+
+def test_cli_merge(tmp_path: Path) -> None:
+    output = tmp_path / "nested" / "merged.json"
+    result = runner.invoke(
+        app, ["merge", baseline, candidate, baseline, "--output", str(output)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "290.00 ms" in result.output
+    merged = load_json(output)
+    assert [e.args["city"] for e in merged.events] == ["Lisbon", "Porto", "Lisbon"]
+    assert merged.metadata.total_cost_usd == pytest.approx(0.031)
+    assert merged.total_latency_ms == 290
+
+
+def test_cli_conversion_errors_preserve_destination(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text('{"tool_name":"ok"}\n{"token":"never-print"}')
+    output = tmp_path / "existing"
+    output.write_text("keep")
+    for args in (
+        ["import", str(bad)],
+        ["export", str(bad), "--format", "jsonl"],
+        ["export", baseline, "--format", "unknown"],
+        ["merge", baseline],
+        ["merge", baseline, str(bad)],
+    ):
+        result = runner.invoke(app, [*args, "--output", str(output)])
+        assert result.exit_code == 2 and "never-print" not in result.output
+        if args[0] == "import":
+            assert "line 2" in result.output
+        assert output.read_text() == "keep"

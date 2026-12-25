@@ -2,7 +2,6 @@ import os
 import sys
 import time
 from enum import Enum
-from math import fsum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -10,6 +9,13 @@ import typer
 import yaml
 from pydantic import ValidationError
 
+from .adapters import (
+    JsonlError,
+    export_jsonl,
+    export_mermaid,
+    import_jsonl,
+    merge_cassettes,
+)
 from .banner import print_banner
 from .diff import Policy, diff_cassettes, load_policy
 from .formatters import (
@@ -211,7 +217,7 @@ def doctor(cassette_path: Path) -> None:
     typer.echo(f"Events: {len(events)}")
     typer.echo(f"Unique tools: {len({event.tool_name for event in events})}")
     typer.echo(f"Total cost: ${cassette.metadata.total_cost_usd:.6f}")
-    typer.echo(f"Total latency: {fsum(event.latency_ms for event in events):.2f} ms")
+    typer.echo(f"Total latency: {cassette.total_latency_ms:.2f} ms")
 
     secrets = 0
     warnings = 0
@@ -342,3 +348,62 @@ def redact(
             err=True,
         )
         raise typer.Exit(2) from exc
+
+
+class ExportFormat(str, Enum):
+    jsonl = "jsonl"
+    mermaid = "mermaid"
+
+
+@app.command("import")
+def import_log(input_path: Path, output: Path = typer.Option(..., "--output")) -> None:
+    """Convert a JSONL tool log to a cassette."""
+    try:
+        cassette = import_jsonl(input_path)
+        _replace_file(output, cassette.model_dump_json(indent=2) + "\n")
+    except (OSError, JsonlError) as exc:
+        typer.echo(f"Cannot import log: {exc}", err=True)
+        raise typer.Exit(2) from exc
+
+
+@app.command("export")
+def export_trace(
+    cassette_path: Path,
+    format: ExportFormat = typer.Option(..., "--format"),
+    output: Path | None = typer.Option(None, "--output"),
+) -> None:
+    """Write JSONL or a Mermaid sequence diagram to stdout or a file."""
+    try:
+        cassette = load_json(cassette_path)
+        render = export_jsonl if format == ExportFormat.jsonl else export_mermaid
+        content = render(cassette)
+        if output is None:
+            typer.echo(content, nl=False)
+        else:
+            _replace_file(output, content)
+    except (ValueError, OSError) as exc:
+        typer.echo(
+            "Cannot export cassette. Check input and output paths and schema.", err=True
+        )
+        raise typer.Exit(2) from exc
+
+
+@app.command()
+def merge(
+    paths: list[Path] = typer.Argument(...),
+    output: Path = typer.Option(..., "--output"),
+) -> None:
+    """Combine two or more cassettes in command-line order."""
+    if len(paths) < 2:
+        raise typer.BadParameter("Provide at least two cassettes.")
+    try:
+        merged = merge_cassettes([load_json(path) for path in paths])
+        latency = merged.total_latency_ms
+        _replace_file(output, merged.model_dump_json(indent=2) + "\n")
+    except (ValueError, OSError, OverflowError) as exc:
+        typer.echo("Cannot merge cassettes. Check paths, schemas and totals.", err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(
+        f"Merged {len(merged.events)} calls · {merged.metadata.total_tokens} tokens · "
+        f"${merged.metadata.total_cost_usd:.6f} · {latency:.2f} ms"
+    )

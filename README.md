@@ -123,6 +123,27 @@ evaltrace doctor clean.json
 
 All three commands read `evaltrace.yaml` when present. Watch and redact also accept `--policy path/to/policy.yaml`.
 
+### Import, export, and merge traces
+
+```bash
+evaltrace export examples/cassettes/baseline.json --format jsonl --output calls.jsonl
+evaltrace import calls.jsonl --output restored.json
+evaltrace merge restored.json examples/cassettes/candidate.json --output merged.json
+evaltrace export merged.json --format mermaid
+```
+
+Both export formats print to stdout when you omit `--output`. Paste the Mermaid output into a `mermaid` code fence in a PR to show tool names, status, and latency.
+
+JSONL accepts one tool call per line. For example, this is a complete input line.
+
+```json
+{"tool_name":"find_room","args":{"city":"Lisbon"},"result":{"room":"B12"},"latency":100,"error":null}
+```
+
+Both `latency` and `latency_ms` use milliseconds. Missing IDs are numbered from 1. Missing timestamps default to the run timestamp or the Unix epoch. EvalTrace stores run metadata under `_evaltrace` on the first line, including for an empty trace. JSONL preserves raw payloads, so run `evaltrace redact` before sharing sensitive logs.
+
+Merge follows file order, renumbers calls, and sums tokens, cost, and call latency. Overlapping calls each contribute their full latency.
+
 ## Key Capabilities
 
 | Capability | What you can do |
