@@ -22,76 +22,106 @@
 
 **[Quickstart](#quickstart) · [Terminal Commands](#terminal-command-reference) · [Features](#features) · [MCP Proxy](#zero-code-mcp-proxy) · [Pytest](#pytest-native-mode) · [CI/CD](#cicd) · [Contributing](#contributing)**
 
-![EvalTrace flags an invented coupon_code and three identical find_room calls, then exits with code 1](https://raw.githubusercontent.com/SubhodeepRoy17/evaltrace/main/docs/evaltrace-diff.gif)
+![EvalTrace flags a repeated tool call and exits with code 1](https://raw.githubusercontent.com/SubhodeepRoy17/evaltrace/main/docs/evaltrace-diff.gif)
 
 </div>
 
 ## Quickstart
 
-A booking agent returned the right room. It also invented a coupon and called the same tool three times. **Can your tests catch both changes?** Compare two recorded runs in seconds, without an API key.
+### 1. Install in your repository
 
-### Install from source
-
-Use Python 3.11+ in Bash. The `dev` extra includes pytest.
+From your project root, use an active Python 3.11+ virtual environment. Skip `init` if you already have an `evaltrace.yaml` policy.
 
 ```bash
-git clone https://github.com/SubhodeepRoy17/evaltrace.git
-cd evaltrace
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e '.[dev]'
+pip install evaltrace
+evaltrace version
+evaltrace init
 ```
 
-### Catch a regression
+### 2. Trace your tools
 
-Run this from the repository root. The final command prints the exit code of the comparison.
+Add `@trace` to the sync or async functions that call external services. Put your agent entry point inside the session. This runnable `agent.py` works with [EvalTrace 1.0.0 on PyPI](https://pypi.org/project/evaltrace/1.0.0/). Replace `process` with your own tool.
 
-```bash
-evaltrace diff examples/cassettes/baseline.json examples/cassettes/regression.json
-echo "$?"
-```
+```python
+import os
+from contextlib import nullcontext
 
-The report highlights two changes.
-
-```text
-Failures
-  - Loop: find_room called 3 times with identical arguments (limit 2)
-```
-
-```text
-Argument diffs
-  - find_room #1 /coupon_code  <missing> -> "FREE100"
-```
-
-**Exit 1** comes from the third identical call. The default [policy](#policy) reports argument changes without failing on them alone. Swap in `examples/cassettes/candidate.json` for a passing comparison.
-
-### Record once, replay offline
-
-Paste this into your shell from the repository root. The first call writes a JSON **cassette** with the tool name, arguments, result, and timing. The second call reads the saved result.
-
-```bash
-python - <<'PY'
 from evaltrace.recorder import record, trace
 from evaltrace.replayer import replay
 
+
 @trace
-def find_room(city: str) -> dict[str, str]:
-    print(f"Looking up rooms in {city}")
-    return {"room": "B12"}
+def process(value: str) -> str:
+    print("Running tool")
+    return value.strip()
 
-with record("cassettes/booking.json", metadata={"model": "mock"}):
-    original = find_room("Lisbon")
 
-with replay("cassettes/booking.json"):
-    assert find_room(city="Lisbon") == original
-PY
+def session():
+    mode = os.getenv("EVALTRACE_MODE", "off")
+    if mode == "off":
+        return nullcontext()
+    if mode not in {"record", "replay"}:
+        raise ValueError("Expected record, replay, or off")
+    path = os.environ["EVALTRACE_CASSETTE"]
+    return record(path) if mode == "record" else replay(path)
+
+
+with session():
+    print(process(" input "))
 ```
 
-```text
-Looking up rooms in Lisbon
+The helper reads the environment for the published SDK. The [updated source SDK](#switch-sdk-modes-without-editing-your-agent) provides `EvalTraceSession()` for the same purpose.
+
+### 3. Record, replay, and compare
+
+A cassette is a JSON file containing ordered tool calls and their outcomes. Run these commands in Bash. Review recordings for sensitive data before committing or sharing them.
+
+```bash
+export EVALTRACE_CASSETTE=cassettes/baseline.json
+EVALTRACE_MODE=record python agent.py
+evaltrace doctor "$EVALTRACE_CASSETTE"
+EVALTRACE_MODE=replay python agent.py
+
+export EVALTRACE_CASSETTE=cassettes/candidate.json
+EVALTRACE_MODE=record python agent.py
+evaltrace doctor "$EVALTRACE_CASSETTE"
+evaltrace diff cassettes/baseline.json cassettes/candidate.json
 ```
 
-Only one lookup runs. Use `@trace` on sync or async functions with JSON-compatible inputs and outputs. Wrap each external call you want to skip, including model requests.
+Replay prints the saved result without printing `Running tool`. Untraced code still runs. Use `EVALTRACE_MODE=off` to run normally. To test a change, make it before recording the candidate.
+
+### 4. Connect GitHub Actions
+
+Commit your reviewed cassettes and policy, then save this workflow as `.github/workflows/evaltrace.yml`. Alternatively, generate the candidate in a step before the comparison. The [v1.0.0 action](https://github.com/SubhodeepRoy17/evaltrace/blob/v1.0.0/action.yml) takes two file paths and writes a job summary.
+
+```yaml
+name: EvalTrace
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: SubhodeepRoy17/evaltrace@v1.0.0
+        with:
+          baseline: cassettes/baseline.json
+          candidate: cassettes/candidate.json
+          policy: evaltrace.yaml
+```
+
+A policy failure exits with code 1. Make the `compare` check required to block merges on regressions. See [CI/CD](#cicd) for the updated action’s directory inputs and PR comments.
+
+## Development checkout
+
+### Install from source
+
+Use this path to test unreleased SDK and CLI features from a checkout that includes them. The `dev` extra includes pytest.
+
+```bash
+python -m pip install -e '.[dev]'
+```
 
 ### Switch SDK modes without editing your agent
 
@@ -130,7 +160,7 @@ EVALTRACE_MODE=off python agent.py
 
 ## Terminal Command Reference
 
-Run these Bash examples from the repository root after [installation](#install-from-source). Use `evaltrace --no-banner --help` for compact help and `evaltrace diff --help` for command-specific options.
+Run these Bash examples from the EvalTrace repository root after [installation](#install-from-source). Run `evaltrace init` once if the checkout has no policy. Use `evaltrace --no-banner --help` for compact help and `evaltrace diff --help` for command-specific options.
 
 ### CI cheat sheet
 
@@ -400,11 +430,11 @@ from evaltrace.recorder import trace
 from evaltrace.replayer import replay
 
 @trace
-def find_room(city: str, nonce: str) -> dict[str, str]:
+def process(value: str, nonce: str) -> str:
     raise AssertionError("Live lookup during replay")
 
-with replay("cassettes/booking.json", mode="fuzzy", volatile_keys={"nonce"}):
-    assert find_room("Lisbon", nonce="req-42") == {"room": "B12"}
+with replay("cassettes/baseline.json", mode="fuzzy", volatile_keys={"nonce"}):
+    assert process(" input ", nonce="req-42") == "input"
 ```
 
 </details>
@@ -489,7 +519,7 @@ custom_redaction_patterns:
 
 - **Ignore during comparison.** Paths start at the tool arguments. The `args.` prefix is optional. `metadata.request_id` targets a nested argument, and `args.items.trace_id` skips the ID in each list item. Diff and fuzzy replay ignore these paths. Strict replay checks them. Calls differing only in ignored fields count toward the same loop.
 - **Mask during recording.** Custom patterns supplement built-in masks. For example, `employee-1234` becomes `[REDACTED]` in recorded text. Keep the same rules for replay and MCP sessions. Ignored fields remain in the cassette unless redacted.
-- **Check existing files.** Run `evaltrace doctor cassettes/booking.json` to look for unmasked matches. The scan leaves the file unchanged.
+- **Check existing files.** Run `evaltrace doctor cassettes/baseline.json` to look for unmasked matches. The scan leaves the file unchanged.
 
 ### Override the policy for a comparison
 
@@ -511,6 +541,8 @@ This comparison exits **1** because the sample cost rose 10%. Supply `total_cost
 ## CI/CD
 
 ### GitHub Actions · compare files or directories
+
+This interface requires the updated [action.yml](action.yml) on the referenced branch. For the published tag, use the [file comparison workflow](#4-connect-github-actions).
 
 Save this as `.github/workflows/evaltrace.yml` in your repository. Check in the baseline and either commit the candidate or generate it in a step before the comparison.
 
