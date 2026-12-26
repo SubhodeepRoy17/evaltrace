@@ -1,6 +1,8 @@
 """Validated cassette format and JSON persistence."""
 
+from collections.abc import Iterable
 from datetime import UTC, datetime
+from decimal import Decimal
 from math import fsum
 from pathlib import Path
 from typing import Any, Literal
@@ -63,6 +65,11 @@ class Cassette(_TraceModel):
     @property
     def total_latency_ms(self) -> float:
         return fsum(event.latency_ms for event in self.events)
+
+
+def sum_costs(costs: Iterable[float]) -> float:
+    """Sum decimal amounts before converting back to the cassette's JSON number."""
+    return float(sum(Decimal(str(cost)) for cost in costs))
 
 
 def save_json(cassette: Cassette, path: str | Path) -> None:

@@ -16,7 +16,7 @@ from .diff import (
 )
 from .policy import Policy
 from .privacy import Redactor, Report
-from .schema import Cassette, load_json
+from .schema import Cassette, load_json, sum_costs
 
 
 class _Model(BaseModel):
@@ -100,7 +100,7 @@ def compare_suite(baseline: Path, candidate: Path, policy: Policy) -> SuiteRepor
         new_costs.append(right.metadata.total_cost_usd)
 
     counts = Counter(row.status for row in results)
-    before, after = fsum(old_costs), fsum(new_costs)
+    before, after = sum_costs(old_costs), sum_costs(new_costs)
     summary = SuiteSummary(
         total=len(results),
         passed=counts["passed"],
@@ -155,7 +155,7 @@ def collect_stats(path: Path, policy: Policy) -> UsageStats:
         calls=calls,
         average_latency_ms=fsum(latencies) / calls if calls else 0.0,
         total_tokens=tokens,
-        total_cost_usd=fsum(costs),
+        total_cost_usd=sum_costs(costs),
         tools=tools.most_common(10),
         hotspots=sorted(hotspots, key=lambda row: -row[2]),
     ).with_policy(policy)
