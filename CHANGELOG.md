@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.3.1
+
+- Fix a credential verification bypass in sync and async Python replay and the MCP proxy. Strict and fuzzy replay now reject fingerprinted calls when the key is missing, blank, or incorrect, or the credential has changed. Legacy events without fingerprints still replay without a key.
+- Sanitize verification errors and leave rejected events unconsumed. Fuzzy replay never skips a failed fingerprint check to try a later match.
+- Add regression tests for key handling, constant-time digest comparison, error redaction, and prevention of live tool calls across Python, stdio, HTTP, and offline MCP replay.
+
 ## v1.3.0
 
 - Replay complete MCP sessions offline over stdio, including `initialize`, `tools/list`, and ordered `tools/call` responses recorded from stdio or HTTP/SSE. Legacy tool-only cassettes still support upstream discovery.

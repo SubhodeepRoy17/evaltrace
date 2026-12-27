@@ -26,7 +26,7 @@
 
 </div>
 
-**New in [v1.3.0](CHANGELOG.md#v130)** · [Offline MCP replay](#zero-code-mcp-proxy) · [Regression gates](#policy) · [Benchmarks](#benchmarks)
+**[v1.3.1 security patch](CHANGELOG.md#v131)** · [Fail-closed credential verification](#security--privacy-limitations)
 
 ## Quickstart
 
@@ -91,11 +91,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@v1.3.0
+      - uses: SubhodeepRoy17/evaltrace@v1.3.1
         with:
           baseline_dir: cassettes/baseline.json
           candidate_dir: cassettes/candidate.json
-          evaltrace_version: '1.3.0'
+          evaltrace_version: '1.3.1'
           comment_on_pr: 'false'
 ```
 
@@ -159,8 +159,11 @@ EVALTRACE_MODE=off python agent.py
 
 ## Security & Privacy Limitations
 
-- **Fingerprinting is opt-in when recording.** Set `EVALTRACE_FINGERPRINT_KEY` to a private, randomly generated secret before recording. EvalTrace stores one HMAC-SHA-256 digest of masked argument values in `args_fingerprint`. Keep the key in your local or CI secret store. Events without a fingerprint still use sanitized matching, so different passwords can both match `[REDACTED]`. Re-record older cassettes to enable verification.
-- **Verification is mandatory for fingerprinted events.** Strict, fuzzy, and MCP replay require the original key. A missing, blank, or incorrect key or changed credential rejects the call without consuming the event or running the tool. Fuzzy replay checks the first matching event in recording order, including masked values in ignored fields. Keep the same redaction rules for recording and replay.
+Set `EVALTRACE_FINGERPRINT_KEY` to a private, randomly generated secret before recording to enable credential fingerprinting. For calls with masked arguments, EvalTrace stores an HMAC-SHA-256 digest in `args_fingerprint`. Keep the key in a local or CI secret store and use the same key and redaction rules for replay.
+
+- **Strict replay fails closed.** For each matched event with a fingerprint, a missing, empty, whitespace-only, or incorrect `EVALTRACE_FINGERPRINT_KEY` rejects the call. A changed credential also fails, even if both values appear as `[REDACTED]`. Sync and async Python raise `CassetteMismatchError`. MCP returns a sanitized JSON-RPC error. Verification failures leave the event available for retry without running the tool.
+- **Fuzzy replay enforces the same check.** It selects the first remaining event in recording order whose tool name and sanitized arguments match after filtering volatile and ignored fields. It verifies that event using the digest computed **before filtering**, so masked credentials in ignored fields still count. If verification fails, replay stops matching that call and never tries a later candidate.
+- **Legacy cassettes remain compatible.** Events without `args_fingerprint` use sanitized matching and require no key. Different passwords can therefore match the same `[REDACTED]` value. Re-record with a key to protect those calls.
 - **Replay returns the stored result.** The live caller gets the original result. EvalTrace redacts recognized credentials and custom pattern matches before storage, so replay intentionally returns masked values in their place. Review cassettes with `evaltrace doctor` before sharing. Unrecognized sensitive data can still appear in recordings.
 
 ## Terminal Command Reference
@@ -213,7 +216,7 @@ my-agent/
 └── .github/workflows/evaltrace.yml
 ```
 
-The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.3.0`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
+The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.3.1`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
 
 The workflow checks top-level `cassettes/*.json` files with `doctor`, compares matching names against the base branch, and flags removed recordings. It accepts an empty directory. Review and redact traces before committing them.
 
@@ -262,7 +265,7 @@ Add these four lines to `.pre-commit-config.yaml`. If you already have a `repos:
 ```yaml
 repos:
   - repo: https://github.com/SubhodeepRoy17/evaltrace
-    rev: v1.3.0
+    rev: v1.3.1
     hooks: [{id: evaltrace-doctor}]
 ```
 
@@ -714,20 +717,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@v1.3.0
+      - uses: SubhodeepRoy17/evaltrace@v1.3.1
         id: evaltrace
         with:
           baseline_dir: cassettes/baseline
           candidate_dir: cassettes/candidate
           policy_path: evaltrace.yaml
-          evaltrace_version: '1.3.0'
+          evaltrace_version: '1.3.1'
           comment_on_pr: 'true'
           fail_on_regression: 'true'
 ```
 
 All six inputs are optional. For a single comparison, set both path inputs to JSON files. Two directories select `evaltrace run`, and two files select `evaltrace diff`. A missing default policy uses built-in settings.
 
-**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.3.0` action defaults to EvalTrace `1.3.0`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
+**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.3.1` action defaults to EvalTrace `1.3.1`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
 
 The [action](action.yml) writes a Markdown job summary and updates one bot comment on same-repository PRs. Fork PRs and jobs without comment permissions still get the summary. Set `comment_on_pr: 'false'` to skip comments and omit the write permission.
 
