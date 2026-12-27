@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.3.0
+
+- Replay complete MCP sessions offline over stdio, including `initialize`, `tools/list`, and ordered `tools/call` responses recorded from stdio or HTTP/SSE. Legacy tool-only cassettes still support upstream discovery.
+- Gate argument changes, result changes, reordered calls, and total latency growth. Apply nested ignore paths and list wildcards to arguments and results. Existing policies keep advisory argument checks unless explicitly enabled.
+- Redact recognized secrets and configured patterns in saved MCP exchanges, mismatch errors, and nested diff entries. Comparisons run before report masking. Optional HMAC checks detect masked credential changes during strict replay.
+- Isolate concurrent sessions and synchronize recording and replay across async tasks and threads. Preserve exact cost thresholds when combining recordings.
+- Add repeatable record, replay, diff, and JSON benchmarks with optional time budgets and peak memory measurements.
+- Expand CI to Linux, Windows, and macOS on Python 3.11–3.13. Exercise the official MCP SDK on Linux over stdio, Streamable HTTP (JSON and SSE), and legacy SSE.
+
 ## v1.2.1
 
 - Redact credentials and personal data consistently across reports, CLI diagnostics, replay errors, and MCP error responses.

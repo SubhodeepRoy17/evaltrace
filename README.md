@@ -26,7 +26,7 @@
 
 </div>
 
-**New in [v1.2.1](CHANGELOG.md#v121)** · [Redaction and credential checks](#security--privacy-limitations) · [Tool result diffs](#diffing--regression-gates) · [Pinned CI installs](#cicd)
+**New in [v1.3.0](CHANGELOG.md#v130)** · [Offline MCP replay](#zero-code-mcp-proxy) · [Regression gates](#policy) · [Benchmarks](#benchmarks)
 
 ## Quickstart
 
@@ -91,11 +91,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@v1.2.1
+      - uses: SubhodeepRoy17/evaltrace@v1.3.0
         with:
           baseline_dir: cassettes/baseline.json
           candidate_dir: cassettes/candidate.json
-          evaltrace_version: '1.2.1'
+          evaltrace_version: '1.3.0'
           comment_on_pr: 'false'
 ```
 
@@ -110,6 +110,17 @@ Run this from the EvalTrace checkout to test local changes. The `dev` extra incl
 ```bash
 python -m pip install -e '.[dev]'
 ```
+
+### Benchmarks
+
+From an [editable checkout](#install-from-source), run the full benchmark or set a time budget for selected sizes.
+
+```bash
+python benchmarks/bench_evaltrace.py
+python benchmarks/bench_evaltrace.py --sizes 1000 5000 --max-ms-per-1000 1500
+```
+
+The default run measures 100, 1,000, and 5,000 calls. It reports recording overhead versus bare calls, throughput, elapsed time, and peak Python memory for recording, replay, diff, and redacted JSON generation. The second command exits 1 if any EvalTrace stage exceeds 1,500 ms per 1,000 calls. [Compare runs on the same machine](benchmarks/README.md).
 
 ### Switch SDK modes without editing your agent
 
@@ -202,7 +213,7 @@ my-agent/
 └── .github/workflows/evaltrace.yml
 ```
 
-The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.2.1`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
+The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.3.0`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
 
 The workflow checks top-level `cassettes/*.json` files with `doctor`, compares matching names against the base branch, and flags removed recordings. It accepts an empty directory. Review and redact traces before committing them.
 
@@ -251,7 +262,7 @@ Add these four lines to `.pre-commit-config.yaml`. If you already have a `repos:
 ```yaml
 repos:
   - repo: https://github.com/SubhodeepRoy17/evaltrace
-    rev: v1.2.1
+    rev: v1.3.0
     hooks: [{id: evaltrace-doctor}]
 ```
 
@@ -335,11 +346,13 @@ Both `diff` and `run` support `--format terminal` (default), `markdown`, `html`,
 Use `compare-many` to compare model or prompt revisions for the same scenario. It reads saved cassettes without executing tools. Pass one baseline followed by one or more candidate paths. These examples use the EvalTrace checkout and intentionally exit 1 because one candidate fails.
 
 ```bash
+# Allow argument changes for this ranking while keeping the loop gate.
+echo 'fail_on_argument_change: false' > ranking.yaml
 runs=examples/cassettes
 files=("$runs/baseline.json" "$runs/candidate.json" "$runs/regression.json")
-evaltrace compare-many "${files[@]}"
-evaltrace compare-many "${files[@]}" --format markdown --output leaderboard.md
-evaltrace compare-many "${files[@]}" --format json --output leaderboard.json
+evaltrace compare-many "${files[@]}" --policy ranking.yaml
+evaltrace compare-many "${files[@]}" --policy ranking.yaml --format markdown --output leaderboard.md
+evaltrace compare-many "${files[@]}" --policy ranking.yaml --format json --output leaderboard.json
 ```
 
 | Rank | Candidate | Model | Status | Cost (USD) | Cost delta | Latency (ms) | Loops |
@@ -353,14 +366,16 @@ Use `--format markdown` for a PR or `--format json` for ranked `results`, failur
 
 ### Zero-Code MCP Proxy
 
-For an MCP client that starts its stdio server with `python server.py`, use the first command to record a session. End the session, then switch to the second command for replay. Replace `python server.py` with your server’s launch command.
+Configure your MCP client to launch the first command, replacing `python server.py` with your server command. Let the client initialize, list tools, and call a tool. End the session so EvalTrace saves the cassette. For **fully offline replay**, launch the second command with no server command or URL.
 
 ```bash
 evaltrace proxy --record cassettes/mcp.json -- python server.py
 evaltrace proxy --replay cassettes/mcp.json
 ```
 
-**Offline replay** uses the recorded initialization and discovery responses without launching a server or opening a network connection. Record a complete session that includes `initialize` and `tools/list`. EvalTrace also saves `resources/list` and `prompts/list` when requested. Replay answers `ping`, accepts notifications silently, and returns JSON-RPC error `-32601` for unrecorded methods or discovery pages. Tool calls replay in order. A mismatch returns `-32000` and leaves the expected call available for a retry.
+The proxy answers `initialize` with recorded server capabilities, `tools/list` with saved tool schemas, and `tools/call` with recorded outcomes in order. It starts no upstream process and makes no network requests. It also answers `ping`, accepts notifications silently, and serves recorded `resources/list` and `prompts/list` pages.
+
+An unrecorded method or discovery page returns JSON-RPC error `-32601`. A tool mismatch returns `-32000` and leaves the expected call available for retry.
 
 **Legacy cassettes** contain only tool calls. Supply the upstream to forward initialization, discovery, and notifications while replaying tool calls locally. This also works with newer recordings.
 
@@ -586,7 +601,16 @@ fault_seed: 0
 fault_rules: []
 ```
 
-**Compatibility.** New `Policy()` instances and `evaltrace init` enable the argument gate. With no policy, or when a YAML file omits `fail_on_argument_change`, argument changes remain advisory as in v1.2.x. Results and reordering are advisory by default. Set `max_latency_increase_pct` to a nonnegative percentage to enable the latency gate.
+| Gate | Starter value | What fails CI when enabled |
+| --- | --- | --- |
+| `fail_on_argument_change` | `true` | A matched call’s arguments change after ignored fields are removed. |
+| `fail_on_result_change` | `false` | A matched call’s JSON result changes, including nested values outside ignored paths. |
+| `fail_on_reordered_calls` | `false` | Matched calls change relative order. An insertion alone does not count. |
+| `max_latency_increase_pct` | `null` | Summed tool latency grows by more than the limit. With a zero baseline, any positive latency fails. |
+
+For example, `max_latency_increase_pct: 10` allows a rise from 100 ms to 110 ms. Set it to `null` to disable the latency gate. Disabled gates still report changes.
+
+**Upgrading from v1.2.x** — With no policy file or a YAML file that omits `fail_on_argument_change`, argument changes remain advisory. New `Policy()` instances and policies generated by `evaltrace init` enable this check.
 
 Reports mask sensitive fields after comparison. A change can trigger a failure even when both displayed values are `[REDACTED]`. Pass `load_policy()` to `diff_cassettes` to apply custom patterns to the returned Python report.
 
@@ -629,11 +653,7 @@ Handle timeouts with `TimeoutError`, rate limits with `evaltrace.RateLimitError`
 | --- | --- |
 | `fail_on_new_tool` | A tool name appears for the first time and this check is enabled. |
 | `fail_on_missing_tool` | A baseline tool name disappears entirely and this check is enabled. |
-| `fail_on_argument_change` | A matched call’s arguments change after ignored fields are removed. |
-| `fail_on_reordered_calls` | Matched calls change relative order. Inserting an unrelated call alone does not count. |
-| `fail_on_result_change` | A matched tool call returns a different JSON value and this check is enabled. |
 | `max_cost_increase_pct` | Total cost grows by more than the limit. Any positive cost above a zero baseline fails. |
-| `max_latency_increase_pct` | The sum of call latencies increases by more than the limit. With a zero baseline, any positive duration fails when enabled. |
 | `max_loops` | The same tool and arguments occur more than this many times, even with intervening calls. The default allows two and fails on the third. |
 
 ### Dynamic arguments and custom secrets
@@ -694,20 +714,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@v1.2.1
+      - uses: SubhodeepRoy17/evaltrace@v1.3.0
         id: evaltrace
         with:
           baseline_dir: cassettes/baseline
           candidate_dir: cassettes/candidate
           policy_path: evaltrace.yaml
-          evaltrace_version: '1.2.1'
+          evaltrace_version: '1.3.0'
           comment_on_pr: 'true'
           fail_on_regression: 'true'
 ```
 
 All six inputs are optional. For a single comparison, set both path inputs to JSON files. Two directories select `evaltrace run`, and two files select `evaltrace diff`. A missing default policy uses built-in settings.
 
-**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.2.1` action defaults to EvalTrace `1.2.1`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
+**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.3.0` action defaults to EvalTrace `1.3.0`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
 
 The [action](action.yml) writes a Markdown job summary and updates one bot comment on same-repository PRs. Fork PRs and jobs without comment permissions still get the summary. Set `comment_on_pr: 'false'` to skip comments and omit the write permission.
 
