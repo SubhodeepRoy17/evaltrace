@@ -173,7 +173,7 @@ Prefix each subcommand with `evaltrace`. Invalid CLI arguments generally exit wi
 | `diff --watch` | Refresh a terminal report on save | `0` on Ctrl+C · `2` startup error |
 | `compare-many` | Rank runs against one baseline | `0` all pass · `1` any failure · `2` error |
 | `run` | Compare directories by filename | `0` pass · `1` failure or missing pair · `2` error |
-| `proxy` | Forward, record, or replay MCP calls | Server exit status or `0` on HTTP client EOF · `2` setup error |
+| `proxy` | Forward, record, or replay MCP calls | Server exit status or `0` on HTTP or offline client EOF · `2` setup error |
 | `import` · `export` | Convert JSONL or generate Mermaid | `0` success · `2` error |
 | `pytest --evaltrace-mode=…` | Apply a cassette to a test | pytest exit status |
 
@@ -352,26 +352,32 @@ For an MCP client that starts its stdio server with `python server.py`, use the 
 
 ```bash
 evaltrace proxy --record cassettes/mcp.json -- python server.py
+evaltrace proxy --replay cassettes/mcp.json
+```
+
+**Offline replay** uses the recorded initialization and discovery responses without launching a server or opening a network connection. Record a complete session that includes `initialize` and `tools/list`. EvalTrace also saves `resources/list` and `prompts/list` when requested. Replay answers `ping`, accepts notifications silently, and returns JSON-RPC error `-32601` for unrecorded methods or discovery pages. Tool calls replay in order. A mismatch returns `-32000` and leaves the expected call available for a retry.
+
+**Legacy cassettes** contain only tool calls. Supply the upstream to forward initialization, discovery, and notifications while replaying tool calls locally. This also works with newer recordings.
+
+```bash
 evaltrace proxy --replay cassettes/mcp.json -- python server.py
 evaltrace proxy -- python server.py
 ```
 
-Keep the `--` separator. All three modes launch the server. Replay answers `tools/call` locally in order and returns a JSON-RPC error on mismatch. Initialization, discovery, and notifications still reach the server. The last command forwards everything.
-
 #### Remote HTTP and SSE servers
 
-Keep the MCP client on stdio and pass exactly one upstream target, either `--url` or a local server command. Replace the URL below with your HTTP or HTTPS endpoint. Choose one command per session. Use at most one of `--record` and `--replay`.
+Keep the MCP client on stdio. Use `--url` for a remote upstream and omit it for offline replay. Replace the URL below with your HTTP or HTTPS endpoint. Choose one command per session. Use at most one of `--record` and `--replay`.
 
 ```bash
 MCP_URL=http://127.0.0.1:8000/mcp
 evaltrace proxy --url "$MCP_URL" --record cassettes/remote.json
-evaltrace proxy --url "$MCP_URL" --replay cassettes/remote.json
+evaltrace proxy --replay cassettes/remote.json
 evaltrace proxy --url "$MCP_URL"
 ```
 
 The proxy accepts JSON or SSE responses to HTTP POST requests and supports legacy SSE endpoint discovery during initialization. It processes one client request at a time, forwarding progress notifications while awaiting a reply. Servers that require concurrent client requests or background event delivery are outside this mode’s scope.
 
-Both transports use the same cassette format. During replay, `tools/call` requests are answered locally. A mismatch returns JSON-RPC error `-32000` without contacting the URL. Other messages, including `initialize` and `tools/list`, still contact the remote server.
+Both transports use the same cassette format. For legacy recordings, use `evaltrace proxy --url "$MCP_URL" --replay cassettes/remote.json` to forward non-tool messages to the remote server.
 
 <details>
 <summary>Try record and replay with the included mock server</summary>
@@ -549,7 +555,7 @@ print(format_terminal(report))
 ```
 
 - `record(path, metadata=None, *, policy=None)` yields a `Cassette` and saves it on exit. `replay(path, mode="strict", *, volatile_keys=..., policy=None, fault_rules=None, seed=None)` loads it for playback.
-- `load_json(path)` and `save_json(cassette, path)` read and write version `"1.0"` cassettes. The top-level fields are `version`, `metadata`, and `events`.
+- `load_json(path)` and `save_json(cassette, path)` read and write version `"1.0"` cassettes. The top-level fields are `version`, `metadata`, `events`, and optional `mcp_interactions` for MCP lifecycle exchanges.
 - Metadata accepts `model`, `prompt_hash`, `timestamp`, `total_tokens`, and `total_cost_usd`. Supply usage and cost yourself. Both default to zero.
 - Each event has `id`, `tool_name`, `args`, `result`, `error`, `latency_ms`, `timestamp`, and optional `metadata` and `args_fingerprint`. Replay restores supported built-in exceptions and uses `RuntimeError` for unknown types.
 - `diff_cassettes(baseline, candidate, policy=None)` returns a `DiffReport`. Pass `load_policy()` to read `evaltrace.yaml` explicitly in Python. All four formatters accept a report and return a string.

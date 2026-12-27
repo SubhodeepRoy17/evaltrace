@@ -48,9 +48,7 @@ app.run(transport="stdio")
                 "evaltrace.mcp_proxy",
                 f"--{mode}-path",
                 str(path),
-                "--",
-                sys.executable,
-                str(server),
+                *(["--", sys.executable, str(server)] if mode == "record" else []),
             ],
             cwd=tmp_path,
             env={"PYTHONUTF8": "1"},
@@ -162,7 +160,8 @@ def test_transport_recovers_and_replay_rejects_secrets(
     assert replies[3]["error"]["code"] == -32602
     assert replies[4]["result"] == {"text": "成功 🌐"}
     events = load_json(path).events
-    assert events[0].args == {"query": stored_contact}
+    assert events[0].args == {"query": "[REDACTED]"}
+    assert stored_contact not in path.read_text(encoding="utf-8")
     assert len(events) == 5 and events[-1].result == replies[-1]["result"]
     assert [json.loads(e.error) for e in events[:4]] == [
         r["error"] for r in replies[:4]

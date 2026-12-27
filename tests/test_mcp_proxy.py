@@ -166,11 +166,41 @@ def remote() -> Iterator[tuple[str, list[tuple[str, str, dict, dict]]]]:
                 self.send_header("Mcp-Session-Id", "session-1")
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                response["result"] = {"protocolVersion": "2025-03-26"}
+                response["result"] = {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "mock", "version": "1"},
+                    "instructions": "contact owner@example.org",
+                }
                 self.wfile.write(json.dumps(response, indent=2).encode())
                 return
             if row["method"] == "tools/list":
-                response["result"] = {"tools": []}
+                response["result"] = {
+                    "tools": [
+                        {
+                            "name": "echo",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "value": {"type": "integer"},
+                                    "password": {
+                                        "type": "string",
+                                        "default": "unsafeDefault",
+                                    },
+                                },
+                            },
+                        }
+                    ]
+                }
+            elif row["method"] == "resources/list":
+                response["result"] = {
+                    "resources": [{"uri": "file:///notes", "name": "notes"}]
+                }
+            elif row["method"] == "prompts/list":
+                response["error"] = {
+                    "code": -32601,
+                    "message": "disabled for Bearer promptSecret",
+                }
             elif row["params"]["name"] == "reject":
                 response["error"] = {"code": -32602, "message": "invalid", "data": [1]}
             elif row["params"]["name"] == "sensitive":
@@ -376,3 +406,196 @@ def test_mcp_fingerprint_verification(remote, tmp_path: Path, monkeypatch) -> No
     assert "fingerprint" in messages[0]["error"]["message"]
     assert "other-pass" not in json.dumps(messages)
     assert "result" in messages[1] and len(requests) == 1
+
+
+def rpc(rpc_id: int | str, method: str, **params: Any) -> bytes:
+    return (
+        json.dumps(
+            {"jsonrpc": "2.0", "id": rpc_id, "method": method, "params": params}
+        ).encode()
+        + b"\n"
+    )
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http", "sse"])
+def test_full_offline_session(
+    transport: str, tmp_path: Path, remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("evaltrace.yaml").write_text("custom_redaction_patterns: ['tenant-[0-9]+']")
+    path = tmp_path / "session.json"
+    url, requests = remote
+    notification = _SETUP.splitlines(keepends=True)[1]
+    setup = (
+        rpc(
+            0,
+            "initialize",
+            clientInfo={"name": "tenant-111", "version": "1"},
+            token="initSecret",
+        )
+        + notification
+        + rpc("list", "tools/list", contact="client@example.org")
+    )
+    data = (
+        setup + call(1, "echo", value=1, contact="user@example.org") + call(2, "fail")
+    )
+    if transport == "stdio":
+        proxy(tmp_path / "server.log", data, "--record-path", path)
+    else:
+        data += rpc(3, "resources/list") + rpc(4, "prompts/list")
+        http_proxy(
+            url + ("/stream" if transport == "sse" else "/rpc"),
+            data,
+            "--record",
+            str(path),
+        )
+    cassette = load_json(path)
+    assert [event.tool_name for event in cassette.events] == ["echo", "fail"]
+    init, listing, *_ = cassette.mcp_interactions
+    assert init.method == "initialize" and listing.method == "tools/list"
+    assert init.params["clientInfo"]["name"] == "[REDACTED]"
+    assert listing.params["contact"] == "[REDACTED]"
+    assert cassette.events[0].args["contact"] == "[REDACTED]"
+    checked = CliRunner().invoke(app, ["doctor", str(path), "--quiet"])
+    assert checked.exit_code == 0 and not checked.output
+    original = path.read_text(encoding="utf-8")
+    for secret in [
+        "tenant-111",
+        "initSecret",
+        "example.org",
+        "unsafeDefault",
+        "promptSecret",
+    ]:
+        assert secret not in original
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("offline replay attempted an upstream operation")
+
+    requests.clear()
+    monkeypatch.setattr("evaltrace.mcp_proxy.subprocess.Popen", forbidden)
+    monkeypatch.setattr("evaltrace.mcp_proxy.HTTPTransport", forbidden)
+    monkeypatch.setattr("socket.socket.connect", forbidden)
+    replay_data = (
+        rpc("new", "initialize", clientInfo={"name": "different"})
+        + notification
+        + rpc(10, "tools/list")
+        + rpc(11, "ping")
+        + call(12, "echo", value=1, contact="user@example.org")
+        + call(13, "sk-badName", password="rawPassword", value="Bearer rawToken")
+        + call(14, "fail")
+        + rpc(15, "unknown/tenant-222", token="unseen")
+        + rpc(16, "resources/list")
+        + rpc(17, "prompts/list")
+        + rpc(18, "tools/list", cursor="not-recorded")
+        + rpc(19, "tools/list")
+    )
+    result = CliRunner().invoke(
+        app, ["proxy", "--replay", str(path)], input=replay_data
+    )
+    assert result.exit_code == 0, result.output
+    for secret in [
+        "sk-badName",
+        "rawPassword",
+        "rawToken",
+        "tenant-222",
+        "unseen",
+        "promptSecret",
+    ]:
+        assert secret not in result.output
+    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [r["id"] for r in replies] == ["new", *range(10, 20)]
+    assert all(r["jsonrpc"] == "2.0" for r in replies)
+    handshake = replies[0]["result"]
+    assert handshake["protocolVersion"] == "2025-03-26"
+    assert handshake["capabilities"] == {"tools": {}}
+    assert handshake["serverInfo"] == {"name": "mock", "version": "1"}
+    assert replies[1]["result"] == replies[-1]["result"] == listing.result
+    properties = listing.result["tools"][0]["inputSchema"]["properties"]
+    assert properties["value"] == {"type": "integer"}
+    assert replies[2]["result"] == {}
+    assert replies[3]["result"] == cassette.events[0].result
+    assert "mismatch" in replies[4]["error"]["message"]
+    if transport == "stdio":
+        assert replies[5]["error"]["code"] == -32602
+        assert replies[7]["error"]["code"] == -32601
+    else:
+        assert properties["password"] == {"type": "string"}
+        assert replies[5]["result"] == cassette.events[1].result
+        assert replies[7]["result"]["resources"][0]["name"] == "notes"
+        assert replies[8]["error"]["message"] == "disabled for [REDACTED]"
+    assert replies[6]["error"]["code"] == replies[9]["error"]["code"] == -32601
+    assert not requests and path.read_text(encoding="utf-8") == original
+
+
+def test_legacy_cassette_requires_upstream_for_discovery(
+    tmp_path: Path, remote
+) -> None:
+    path = tmp_path / "legacy.json"
+    path.write_text(
+        '{"version":"1.0","events":[{"id":"1","tool_name":"lookup","args":{},"result":42}]}'
+    )
+    cassette = load_json(path)
+    assert not cassette.mcp_interactions
+    assert "mcp_interactions" not in cassette.model_dump()
+    result = CliRunner().invoke(app, ["proxy", "--replay", str(path)], input=_SETUP)
+    assert result.exit_code == 2 and "--url" in result.output
+    url, requests = remote
+    responses = http_proxy(url, _SETUP + call(5, "lookup"), "--replay", str(path))
+    assert [row[2]["method"] for row in requests] == [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+    ]
+    assert responses[-1]["result"] == 42
+    log = tmp_path / "legacy.log"
+    responses = proxy(log, _SETUP + call(5, "lookup"), "--replay-path", path)
+    assert log.read_bytes() == _SETUP
+    assert next(r for r in responses if r.get("id") == 5)["result"] == 42
+
+
+def test_redact_imported_mcp_schema_keeps_property_types(tmp_path: Path) -> None:
+    path = tmp_path / "external.json"
+    path.write_text(
+        json.dumps(
+            {
+                "mcp_interactions": [
+                    {
+                        "method": "tools/list",
+                        "params": {"token": "request-secret"},
+                        "result": {
+                            "tools": [
+                                {
+                                    "name": "login",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "password": {
+                                                "type": "string",
+                                                "default": "raw-value",
+                                                "examples": ["example-value"],
+                                            },
+                                            "contact": {
+                                                "type": "string",
+                                                "description": "owner@example.org",
+                                            },
+                                        },
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        )
+    )
+    runner = CliRunner()
+    checked = runner.invoke(app, ["doctor", str(path)])
+    assert checked.exit_code == 1 and checked.output.count("unredacted secret") == 2
+    assert runner.invoke(app, ["redact", str(path), "--in-place"]).exit_code == 0
+    (listing,) = load_json(path).mcp_interactions
+    assert listing.params["token"] == "[REDACTED]"
+    assert listing.result["tools"][0]["inputSchema"]["properties"] == {
+        "password": {"type": "string"},
+        "contact": {"type": "string", "description": "[REDACTED]"},
+    }
+    assert runner.invoke(app, ["doctor", str(path), "--quiet"]).exit_code == 0

@@ -55,10 +55,30 @@ class CassetteMetadata(_TraceModel):
     total_cost_usd: float = Field(default=0.0, ge=0)
 
 
+MCPMethod = Literal["initialize", "tools/list", "resources/list", "prompts/list"]
+
+
+class MCPInteraction(_TraceModel):
+    """A discovery exchange without the client's transient JSON-RPC ID."""
+
+    method: MCPMethod
+    params: dict[str, JsonValue] = Field(default_factory=dict)
+    result: JsonValue = None
+    error: dict[str, JsonValue] | None = None
+
+
 class Cassette(_TraceModel):
     version: Literal["1.0"] = "1.0"
     metadata: CassetteMetadata = Field(default_factory=CassetteMetadata)
     events: list[ToolCallEvent] = Field(default_factory=list)
+    mcp_interactions: list[MCPInteraction] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if not self.mcp_interactions:
+            data.pop("mcp_interactions", None)
+        return data
 
     @property
     def total_latency_ms(self) -> float:

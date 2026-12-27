@@ -33,7 +33,7 @@ from .formatters import (
     format_suite_terminal,
     format_terminal,
 )
-from .mcp_proxy import run_proxy
+from .mcp_proxy import MissingLifecycleError, run_proxy
 from .policy import project_policy
 from .privacy import Redactor, sanitize, scan
 from .project import initialize
@@ -298,15 +298,22 @@ def proxy(
         None, "--url", help="Remote HTTP or HTTPS MCP endpoint."
     ),
     record: Path | None = typer.Option(None, "--record"),
-    replay: Path | None = typer.Option(None, "--replay"),
+    replay: Path | None = typer.Option(
+        None,
+        "--replay",
+        help="Omit the upstream for offline replay of recorded MCP discovery and tool calls.",
+    ),
 ) -> None:
-    """Bridge MCP stdio to a local server or remote HTTP/SSE endpoint."""
+    """Replay MCP offline or bridge stdio to a local or HTTP/SSE server."""
     if record is not None and replay is not None:
         raise typer.BadParameter("Choose only one of --record and --replay.")
     try:
         status = run_proxy(
             command or [], url=url, record_path=record, replay_path=replay
         )
+    except MissingLifecycleError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from exc
     except (OSError, ValueError, yaml.YAMLError) as exc:
         typer.echo("Cannot run proxy. Check paths and input files.", err=True)
         raise typer.Exit(2) from exc

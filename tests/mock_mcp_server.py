@@ -18,9 +18,23 @@ with open(sys.argv[1], "wb") as log:
             continue
         response = {"jsonrpc": "2.0", "id": request["id"]}
         if method == "initialize":
-            response["result"] = {"protocolVersion": "2025-03-26", "capabilities": {}}
+            response["result"] = {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock", "version": "1"},
+            }
         elif method == "tools/list":
-            response["result"] = {"tools": [{"name": "echo"}]}
+            response["result"] = {
+                "tools": [
+                    {
+                        "name": "echo",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"value": {"type": "integer"}},
+                        },
+                    }
+                ]
+            }
         elif method == "tools/call":
             if request["params"]["name"] == "echo":
                 response["result"] = {

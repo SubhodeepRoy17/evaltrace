@@ -13,7 +13,7 @@ from pathlib import Path
 from queue import Queue
 from threading import Thread
 from time import perf_counter_ns
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, get_args
 
 import yaml
 
@@ -23,10 +23,16 @@ from .privacy import (
     Redactor,
     fingerprint_key,
     fingerprint_matches,
-    redact,
     snapshot_arguments,
 )
-from .schema import Cassette, ToolCallEvent, load_json, save_json
+from .schema import (
+    Cassette,
+    MCPInteraction,
+    MCPMethod,
+    ToolCallEvent,
+    load_json,
+    save_json,
+)
 
 
 def _message(line: bytes) -> dict[str, Any]:
@@ -46,6 +52,10 @@ def _error(message: str, code: int = -32000) -> dict[str, Any]:
     return {"error": {"code": code, "message": message}}
 
 
+class MissingLifecycleError(ValueError):
+    """Offline discovery requires a cassette recorded with lifecycle exchanges."""
+
+
 class _Session:
     def __init__(
         self, record_path: str | Path | None, replay_path: str | Path | None
@@ -56,9 +66,10 @@ class _Session:
         self.record_path = record_path
         self.recording = Cassette() if record_path is not None else None
         self.pending: dict[str | int, tuple[ToolCallEvent, int]] = {}
-        self.remaining = (
-            deque(load_json(replay_path).events) if replay_path is not None else None
-        )
+        self.discovery_pending: dict[str | int, MCPInteraction] = {}
+        cassette = load_json(replay_path) if replay_path is not None else None
+        self.remaining = deque(cassette.events) if cassette is not None else None
+        self.interactions = cassette.mcp_interactions if cassette is not None else []
 
     def save(self) -> None:
         if self.recording is None or self.record_path is None:
@@ -68,19 +79,60 @@ class _Session:
         self.recording.events = [
             event for event in self.recording.events if event.id not in unfinished
         ]
+        incomplete = {id(item) for item in self.discovery_pending.values()}
+        self.recording.mcp_interactions = [
+            item
+            for item in self.recording.mcp_interactions
+            if id(item) not in incomplete
+        ]
         save_json(self.recording, self.record_path)
 
-    def request(self, line: bytes) -> bytes | None:
-        """Return a local reply, or None to forward the original bytes."""
-        if self.recording is None and self.remaining is None:
-            return None
-        request = _message(line)
-        if request.get("method") != "tools/call" or "id" not in request:
+    def discovery(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "ping":
+            return {"result": {}}
+        # Client identity, progress tokens and RPC IDs can change across sessions.
+        cursor = self.safe.clean(params.get("cursor"))
+        for item in self.interactions:
+            if item.method == method and item.params.get("cursor") == cursor:
+                if item.error is not None:
+                    return {"error": item.error}
+                return {"result": item.result}
+        return _error("Method or discovery page not recorded in cassette", -32601)
+
+    def request(
+        self, request: dict[str, Any], *, offline: bool = False
+    ) -> bytes | None:
+        """Return a local reply, or None for passthrough and notifications."""
+        if "id" not in request or (self.recording is None and self.remaining is None):
             return None
         rpc_id = request["id"]
+        method = request.get("method")
         params = request.get("params")
         if not isinstance(params, dict):
             params = {}
+        if method != "tools/call":
+            if (
+                self.recording is not None
+                and method in get_args(MCPMethod)
+                and type(rpc_id) in (str, int)
+            ):
+                item = MCPInteraction(method=method, params=self.safe.clean(params))
+                self.recording.mcp_interactions.append(item)
+                self.discovery_pending[rpc_id] = item
+            if not offline:
+                return None
+            reply = self.discovery(method, params)
+        else:
+            reply = self._tool_request(rpc_id, params)
+            if reply is None:
+                return None
+        if "error" in reply:
+            reply["error"] = self.safe.clean(reply["error"])
+        return json.dumps({"jsonrpc": "2.0", "id": rpc_id, **reply}).encode() + b"\n"
+
+    def _tool_request(
+        self, rpc_id: int | str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
         name = params.get("name")
         args, digest = snapshot_arguments(
             params.get("arguments", {}), self.patterns, self.key
@@ -92,23 +144,19 @@ class _Session:
         ):
             if self.remaining is None:
                 return None
-            reply = _error("Invalid tools/call request", -32602)
+            return _error("Invalid tools/call request", -32602)
         elif self.remaining is not None:
-            reply = self._play(name, args, digest)
-        else:
-            if self.recording is not None:
-                event = ToolCallEvent(
-                    id=str(len(self.recording.events) + 1),
-                    tool_name=name,
-                    args=args,
-                    args_fingerprint=digest,
-                )
-                self.recording.events.append(event)
-                self.pending[rpc_id] = event, perf_counter_ns()
-            return None
-        if "error" in reply:
-            reply["error"] = self.safe.clean(reply["error"])
-        return json.dumps({"jsonrpc": "2.0", "id": rpc_id, **reply}).encode() + b"\n"
+            return self._play(name, args, digest)
+        if self.recording is not None:
+            event = ToolCallEvent(
+                id=str(len(self.recording.events) + 1),
+                tool_name=self.safe.text(name),
+                args=self.safe.clean(args),
+                args_fingerprint=digest,
+            )
+            self.recording.events.append(event)
+            self.pending[rpc_id] = event, perf_counter_ns()
+        return None
 
     def _play(
         self, name: str, args: dict[str, Any], digest: str | None
@@ -119,9 +167,12 @@ class _Session:
             )
         event = self.remaining[0]
         # Compare JSON rather than Python values so true and 1 remain distinct.
-        if event.tool_name != name or json.dumps(
-            event.args, sort_keys=True
-        ) != json.dumps(args, sort_keys=True):
+        # Older proxy recordings can still contain unmasked PII.
+        expected = json.dumps(event.args, sort_keys=True)
+        if event.tool_name not in (name, self.safe.text(name)) or (
+            expected != json.dumps(args, sort_keys=True)
+            and expected != json.dumps(self.safe.clean(args), sort_keys=True)
+        ):
             return _error(
                 f"Cassette mismatch: expected {self.safe.text(event.tool_name)} {self.safe.clean(event.args)}, "
                 f"got {self.safe.text(name)} {self.safe.clean(args)}"
@@ -142,7 +193,7 @@ class _Session:
 
     def response(self, line: bytes) -> bytes:
         message = _message(line)
-        if self.pending:
+        if self.pending or self.discovery_pending:
             self._capture(message)
         if "error" in message:
             error = self.safe.clean(message["error"])
@@ -157,15 +208,26 @@ class _Session:
             return
         if "result" not in message and "error" not in message:
             return
+        if item := self.discovery_pending.pop(rpc_id, None):
+            if "error" in message:
+                error = self.safe.clean(message["error"])
+                item.error = (
+                    error
+                    if isinstance(error, dict)
+                    else _error("Invalid server error")["error"]
+                )
+            else:
+                item.result = self.safe.discovery_result(item.method, message["result"])
+            return
         pending = self.pending.pop(rpc_id, None)
         if pending is None:
             return
         event, start = pending
         event.latency_ms = (perf_counter_ns() - start) / 1_000_000
         if "error" in message:
-            event.error = json.dumps(redact(message["error"], patterns=self.patterns))
+            event.error = json.dumps(self.safe.clean(message["error"]))
         else:
-            event.result = redact(message["result"], patterns=self.patterns)
+            event.result = self.safe.clean(message["result"])
 
 
 def _pump(process: subprocess.Popen[bytes], session: _Session) -> None:
@@ -193,13 +255,13 @@ def _pump(process: subprocess.Popen[bytes], session: _Session) -> None:
             _write(sys.stdout.buffer, session.response(line))
         elif not line:
             process.stdin.close()  # Keep draining responses after client EOF.
-        elif (reply := session.request(line)) is not None:
+        elif (reply := session.request(_message(line))) is not None:
             _write(sys.stdout.buffer, reply)
         else:
             _write(process.stdin, line)
 
 
-def _http_pump(transport: HTTPTransport, session: _Session) -> None:
+def _client_pump(transport: HTTPTransport | None, session: _Session) -> None:
     for line in sys.stdin.buffer:
         if not line.strip():
             continue
@@ -216,8 +278,11 @@ def _http_pump(transport: HTTPTransport, session: _Session) -> None:
             and "id" not in request
         ):
             continue
-        if (reply := session.request(line)) is not None:
+        if (reply := session.request(request, offline=transport is None)) is not None:
             _write(sys.stdout.buffer, reply)
+            continue
+        if transport is None:
+            # JSON-RPC notifications, including notifications/initialized, are silent.
             continue
         try:
             for message in transport.exchange(request, line):
@@ -247,14 +312,23 @@ def run_proxy(
     """Bridge client stdio to a local process or an HTTP MCP endpoint."""
     if record_path is not None and replay_path is not None:
         raise ValueError("record_path and replay_path are mutually exclusive")
-    if bool(command) == (url is not None):
+    if (command and url is not None) or (
+        not command and url is None and replay_path is None
+    ):
         raise ValueError("Provide either --url or a server command after --")
     session = _Session(record_path, replay_path)
+    if not command and url is None:
+        if not session.interactions:
+            raise MissingLifecycleError(
+                "No recorded MCP lifecycle data. Supply --url or a server command after -- for legacy replay."
+            )
+        _client_pump(None, session)
+        return 0
     with ExitStack() as stack:
         if url is not None:
             transport = HTTPTransport(url, stack)
             stack.callback(session.save)
-            _http_pump(transport, session)
+            _client_pump(transport, session)
             return 0
 
         env = os.environ.copy()
@@ -291,8 +365,6 @@ def main() -> int:
     command = options.command
     if command[:1] == ["--"]:
         command = command[1:]
-    if bool(command) == (options.url is not None):
-        parser.error("Provide either --url or a server command after --")
     try:
         return run_proxy(
             command,
@@ -300,6 +372,8 @@ def main() -> int:
             record_path=options.record_path,
             replay_path=options.replay_path,
         )
+    except MissingLifecycleError as exc:
+        parser.error(str(exc))
     except (OSError, ValueError, yaml.YAMLError):
         parser.error("Cannot run proxy. Check the server, cassette, and policy.")
 

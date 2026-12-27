@@ -167,10 +167,16 @@ _PII = {
 
 
 _PHONE_FIELD = re.compile(r"^phone(?:_?number)?$", re.I)
+_SCHEMA_VALUES = frozenset({"default", "examples", "example", "const", "enum"})
 
 
 def scan(
-    value: JsonValue, patterns: tuple[re.Pattern[str], ...], path: str = "$"
+    value: JsonValue,
+    patterns: tuple[re.Pattern[str], ...],
+    path: str = "$",
+    *,
+    tool_list: bool = False,
+    properties: bool = False,
 ) -> Iterator[tuple[str, str]]:
     """Use positions for arbitrary JSON keys so diagnostics never expose key text."""
     if isinstance(value, dict):
@@ -182,15 +188,28 @@ def scan(
                 else f"{path}[field {index + 1}]"
             )
             yield from scan(key, patterns, f"{field} (key)")
-            if _CREDENTIAL_FIELD.search(key) and item not in (None, "", "[REDACTED]"):
-                yield "secret", field
-            else:
-                if _PHONE_FIELD.fullmatch(key) and re.fullmatch(r"1?\d{10}", str(item)):
-                    yield "phone", field
-                yield from scan(item, patterns, field)
+            definition = properties and isinstance(item, dict)
+            if _CREDENTIAL_FIELD.search(key) and item not in (None, "", _MASK):
+                if not definition or _SCHEMA_VALUES.intersection(item):
+                    yield "secret", field
+                    continue
+            if _PHONE_FIELD.fullmatch(key) and re.fullmatch(r"1?\d{10}", str(item)):
+                yield "phone", field
+            discovery = (
+                key == "result"
+                and path.startswith("$.mcp_interactions[")
+                and value.get("method") == "tools/list"
+            )
+            yield from scan(
+                item,
+                patterns,
+                field,
+                tool_list=tool_list or discovery,
+                properties=tool_list and key == "properties",
+            )
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            yield from scan(item, patterns, f"{path}[{index}]")
+            yield from scan(item, patterns, f"{path}[{index}]", tool_list=tool_list)
     elif isinstance(value, str):
         if _CREDENTIAL.search(value) or any(
             pattern.search(value) for pattern in patterns
@@ -255,11 +274,16 @@ class Redactor:
             or _PII_FIELD.search(key)
         )
 
-    def clean(self, value: JsonValue) -> JsonValue:
+    def discovery_result(self, method: str, value: JsonValue) -> JsonValue:
+        return self.clean(value, tool_list=method == "tools/list")
+
+    def clean(
+        self, value: JsonValue, *, tool_list: bool = False, properties: bool = False
+    ) -> JsonValue:
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, list):
-            return [self.clean(item) for item in value]
+            return [self.clean(item, tool_list=tool_list) for item in value]
         if isinstance(value, dict):
             result: dict[str, JsonValue] = {}
             for key, item in value.items():
@@ -270,10 +294,20 @@ class Redactor:
                     # A preview can omit ambiguous values, never overwrite with raw data.
                     result[safe] = _MASK
                     continue
-                result[safe] = (
-                    _MASK
-                    if self.sensitive(key) and item is not None
-                    else self.clean(item)
+                if self.sensitive(key) and item is not None:
+                    if properties and isinstance(item, dict):
+                        # JSON Schema property names describe inputs, not credentials.
+                        # Omit literal values supplied for sensitive fields.
+                        item = {
+                            k: v for k, v in item.items() if k not in _SCHEMA_VALUES
+                        }
+                    else:
+                        result[safe] = _MASK
+                        continue
+                result[safe] = self.clean(
+                    item,
+                    tool_list=tool_list,
+                    properties=tool_list and key == "properties",
                 )
             return result
         return value
@@ -300,6 +334,16 @@ def sanitize(cassette: Cassette, patterns: _Patterns) -> Cassette:
         update={
             "metadata": metadata,
             "events": [safe.event(event) for event in cassette.events],
+            "mcp_interactions": [
+                item.model_copy(
+                    update={
+                        "params": safe.clean(item.params),
+                        "result": safe.discovery_result(item.method, item.result),
+                        "error": safe.clean(item.error),
+                    }
+                )
+                for item in cassette.mcp_interactions
+            ],
         }
     )
 
