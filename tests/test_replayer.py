@@ -1,6 +1,8 @@
 import asyncio
+import hmac
 from pathlib import Path
 from random import getstate
+from unittest.mock import patch
 
 import pytest
 from pydantic import SecretStr, ValidationError
@@ -447,60 +449,110 @@ def test_strict_fingerprints_are_deterministic_and_private(
 
 @pytest.mark.parametrize("mode", ["strict", "fuzzy"])
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "unset",
+        "empty",
+        "spaces",
+        "wrong-key",
+        "changed-password",
+        "changed-api-key",
+        "legacy",
+    ],
+)
 def test_replay_requires_fingerprint_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, asynchronous: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    asynchronous: bool,
+    case: str,
 ) -> None:
     path = tmp_path / "protected.json"
     env = "EVALTRACE_FINGERPRINT_KEY"
     key = "original-test-key"
-    live = []
+    wrong_key = "rotated-test-key"
+    credentials = {"password": "original-password", "api_key": "original-api-value"}
+    live: list[str] = []
 
     @trace
-    def sync_tool(password: str) -> str:
-        live.append(password)
+    def sync_tool(password: str, api_key: str) -> str:
+        live.append("sync")
         return "saved"
 
     @trace
-    async def async_tool(password: str) -> str:
-        live.append(password)
+    async def async_tool(password: str, api_key: str) -> str:
+        live.append("async")
         return "saved"
 
-    async def invoke(password: str) -> str:
-        return await async_tool(password) if asynchronous else sync_tool(password)
+    async def invoke(args: dict[str, str]) -> str:
+        return await async_tool(**args) if asynchronous else sync_tool(**args)
 
     async def exercise() -> None:
-        monkeypatch.setenv(env, key)
+        if case == "legacy":
+            monkeypatch.delenv(env, raising=False)
+        else:
+            monkeypatch.setenv(env, key)
         with record(path) as cassette:
-            await invoke("original-password")
-        digest = cassette.events[0].args_fingerprint
-        assert digest
-        secrets = [
-            key,
-            "rotated-test-key",
-            "original-password",
-            "other-password",
-            digest,
-        ]
+            await invoke(credentials)
+        assert len(live) == 1
+        live.clear()
+        (event,) = cassette.events
+        assert event.args == {"password": "[REDACTED]", "api_key": "[REDACTED]"}
+        digest = event.args_fingerprint
+        if case == "legacy":
+            assert digest is None and "args_fingerprint" not in path.read_text()
+        else:
+            assert digest
 
-        for supplied in (None, "", "  \t", "rotated-test-key", key):
-            if supplied is None:
-                monkeypatch.delenv(env)
-            else:
-                monkeypatch.setenv(env, supplied)
-            password = "other-password" if supplied == key else "original-password"
-            reason = (
-                "fingerprint mismatch"
-                if supplied and supplied.strip()
-                else "fingerprint key is required"
+        supplied = credentials.copy()
+        if case == "unset":
+            monkeypatch.delenv(env)
+        elif case in ("empty", "spaces", "wrong-key"):
+            monkeypatch.setenv(
+                env, {"empty": "", "spaces": "   ", "wrong-key": wrong_key}[case]
             )
-            with replay(path, mode):
-                with pytest.raises(CassetteMismatchError, match=reason) as caught:
-                    await invoke(password)
+        elif case in ("changed-password", "legacy"):
+            supplied["password"] = "other-password"
+        elif case == "changed-api-key":
+            supplied["api_key"] = "other-api-value"
+
+        with replay(path, mode):
+            if case in ("valid", "legacy"):
+                assert await invoke(supplied) == "saved"
+            else:
+                missing = case in ("unset", "empty", "spaces")
+                reason = (
+                    "fingerprint key is required" if missing else "fingerprint mismatch"
+                )
+                # Check use of the constant-time primitive without timing assertions.
+                with patch(
+                    "evaltrace.replayer.hmac.compare_digest", wraps=hmac.compare_digest
+                ) as compare:
+                    with pytest.raises(CassetteMismatchError, match=reason) as caught:
+                        await invoke(supplied)
+                assert live == []
+                assert digest
+                secrets = [
+                    key,
+                    wrong_key,
+                    *credentials.values(),
+                    *supplied.values(),
+                    digest,
+                ]
+                if missing:
+                    compare.assert_not_called()
+                else:
+                    compare.assert_called_once()
+                    expected, actual = compare.call_args.args
+                    assert expected == digest and actual != digest and len(actual) == 64
+                    secrets.append(actual)
                 assert all(value not in str(caught.value) for value in secrets)
-                if supplied == key:
+                if case in ("changed-password", "changed-api-key"):
                     # A failed check must leave the original event available.
-                    assert await invoke("original-password") == "saved"
-        assert live == ["original-password"]
+                    assert await invoke(credentials) == "saved"
+        assert live == []
 
     asyncio.run(exercise())
 

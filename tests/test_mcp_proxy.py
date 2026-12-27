@@ -394,59 +394,84 @@ def test_mcp_fingerprint_verification(
     path = tmp_path / "secure.json"
     env = "EVALTRACE_FINGERPRINT_KEY"
     key = "fake-hmac-key"
-    monkeypatch.setenv(env, key)
-    http_proxy(
-        url, _SETUP + call(1, "apply", password="first-pass"), "--record", str(path)
-    )
-    requests.clear()
-    digest = load_json(path).events[0].args_fingerprint
-    assert digest
-    assert "first-pass" not in path.read_text() and key not in path.read_text()
+    credentials = {"password": "first-pass", "api_key": "first-api-value"}
 
-    for supplied in (None, "  ", "wrong-test-key", key):
-        if supplied is None:
-            monkeypatch.delenv(env)
-        else:
-            monkeypatch.setenv(env, supplied)
-        data = call(2, "apply", password="first-pass")
-        if supplied == key:
-            data = (
-                call(3, "apply", password="other-pass")
-                + call(4, "apply", value=key)
-                + data
-            )
-        notification = json.loads(call(0, "apply", password="first-pass"))
-        del notification["id"]
-        data = json.dumps(notification).encode() + b"\n" + data
+    def playback(data: bytes) -> list[dict[str, Any]]:
         if transport == "stdio":
             log = tmp_path / "server.log"
             replies = proxy(log, _SETUP + data, "--replay-path", path)
             assert log.read_bytes() == _SETUP
-            replies = [row for row in replies if row.get("id") in (2, 3, 4)]
-        elif transport == "http":
-            replies = http_proxy(url, data, "--replay", str(path))
+            return [row for row in replies if row.get("id") not in (None, 0, "list")]
+        if transport == "http":
+            return http_proxy(url, data, "--replay", str(path))
+        result = CliRunner().invoke(app, ["proxy", "--replay", str(path)], input=data)
+        assert result.exit_code == 0, result.output
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    def capture() -> None:
+        http_proxy(url, _SETUP + call(1, "apply", **credentials), "--record", str(path))
+        assert requests[-1][2]["method"] == "tools/call"
+        requests.clear()
+
+    monkeypatch.setenv(env, key)
+    capture()
+    (event,) = load_json(path).events
+    digest = event.args_fingerprint
+    assert digest
+    assert event.args == {"password": "[REDACTED]", "api_key": "[REDACTED]"}
+    secrets = [
+        key,
+        "wrong-test-key",
+        *credentials.values(),
+        "other-pass",
+        "other-api-value",
+    ]
+    assert all(value not in path.read_text() for value in secrets)
+    secrets.append(digest)
+    original = call(2, "apply", **credentials)
+    notification = json.loads(original)
+    del notification["id"]
+    silent = json.dumps(notification).encode() + b"\n"
+
+    for supplied in (None, "", "   ", "wrong-test-key"):
+        if supplied is None:
+            monkeypatch.delenv(env)
         else:
-            result = CliRunner().invoke(
-                app, ["proxy", "--replay", str(path)], input=data
-            )
-            assert result.exit_code == 0, result.output
-            replies = [json.loads(line) for line in result.stdout.splitlines()]
+            monkeypatch.setenv(env, supplied)
+        (reply,) = playback(silent + original)
         assert not requests
-        error = replies[0]["error"]
-        assert error["code"] == -32000
+        assert reply["id"] == 2 and "result" not in reply
+        assert reply["error"]["code"] == -32000
         reason = (
             "fingerprint mismatch"
-            if supplied and supplied.strip()
+            if supplied == "wrong-test-key"
             else "fingerprint key is required"
         )
-        assert reason in error["message"]
-        assert all(
-            secret not in json.dumps(replies)
-            for secret in (key, "wrong-test-key", "first-pass", "other-pass", digest)
-        )
-        if supplied == key:
-            assert replies[1]["error"]["code"] == -32000
-            assert replies[2]["id"] == 2 and "result" in replies[2]
+        assert reason in reply["error"]["message"]
+        assert all(secret not in json.dumps(reply) for secret in secrets)
+
+    monkeypatch.setenv(env, key)
+    changed = call(3, "apply", **{**credentials, "password": "other-pass"})
+    changed_api = call(4, "apply", **{**credentials, "api_key": "other-api-value"})
+    replies = playback(
+        silent + changed + changed_api + call(5, "apply", value=key) + original
+    )
+    assert not requests
+    assert [row["id"] for row in replies] == [3, 4, 5, 2]
+    for reply in replies[:3]:
+        assert "result" not in reply and reply["error"]["code"] == -32000
+    for reply in replies[:2]:
+        assert "fingerprint mismatch" in reply["error"]["message"]
+    assert all(secret not in json.dumps(replies) for secret in secrets)
+    assert replies[-1]["result"] == event.result
+
+    # Unkeyed recordings keep sanitized matching, even for a changed password.
+    monkeypatch.delenv(env)
+    capture()
+    assert "args_fingerprint" not in path.read_text()
+    (legacy,) = playback(changed)
+    assert legacy["result"] == event.result
+    assert not requests
 
 
 def rpc(rpc_id: int | str, method: str, **params: Any) -> bytes:
