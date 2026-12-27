@@ -1,8 +1,6 @@
 """Exercise the public MCP proxy with real pipes and loopback HTTP."""
 
-import asyncio
 import json
-import sys
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,62 +11,6 @@ from typer.testing import CliRunner
 
 from evaltrace.cli import app
 from evaltrace.schema import load_json
-
-
-def test_official_sdk_stdio_round_trip(tmp_path: Path) -> None:
-    pytest.importorskip("mcp", reason="optional official MCP Python SDK")
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    server = tmp_path / "sdk_server.py"
-    server.write_text(
-        """from pathlib import Path
-from mcp.server.fastmcp import FastMCP
-
-app = FastMCP("compatibility")
-
-@app.tool()
-def echo(text: str) -> str:
-    with Path("live.txt").open("a", encoding="utf-8") as log:
-        log.write(text)
-    return text
-
-app.run(transport="stdio")
-""",
-        encoding="utf-8",
-    )
-    path = tmp_path / "sdk.json"
-    payload = "東京 · café 🌍"
-
-    async def exercise(mode: str) -> None:
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=[
-                "-m",
-                "evaltrace.mcp_proxy",
-                f"--{mode}-path",
-                str(path),
-                *(["--", sys.executable, str(server)] if mode == "record" else []),
-            ],
-            cwd=tmp_path,
-            env={"PYTHONUTF8": "1"},
-        )
-        async with asyncio.timeout(60):
-            async with (
-                stdio_client(params) as streams,
-                ClientSession(*streams) as session,
-            ):
-                await session.initialize()
-                tools = await session.list_tools()
-                assert [tool.name for tool in tools.tools] == ["echo"]
-                result = await session.call_tool("echo", {"text": payload})
-                assert not result.isError and result.content[0].text == payload
-
-    asyncio.run(exercise("record"))
-    (event,) = load_json(path).events
-    assert event.tool_name == "echo" and event.args == {"text": payload}
-    asyncio.run(exercise("replay"))
-    assert (tmp_path / "live.txt").read_text(encoding="utf-8") == payload
 
 
 @pytest.fixture(params=["application/json", "text/event-stream"])

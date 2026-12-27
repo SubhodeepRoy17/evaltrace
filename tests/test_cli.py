@@ -768,13 +768,13 @@ def test_compare_many_no_winner_and_zero_baseline(
 
 def test_compare_many_input_errors(baseline: str, tmp_path: Path) -> None:
     bad = tmp_path / "invalid.json"
-    bad.write_text('{"unexpected": "private"}')
+    bad.write_text('{"unexpected": "private-canary"}')
     for paths in ([], [str(bad)], [str(tmp_path / "missing.json")]):
         result = runner.invoke(
             app, ["compare-many", baseline, *paths, "--format", "json"]
         )
         assert result.exit_code == 2
-        assert "private" not in result.output
+        assert "private-canary" not in result.output
 
 
 @pytest.mark.parametrize(
