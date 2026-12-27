@@ -266,13 +266,14 @@ def test_run_missing_both_directions_and_policy_failure(
 
 @pytest.mark.parametrize("fmt", ["terminal", "markdown", "html"])
 def test_run_missing_only_and_formats(suite: list[str], fmt: str) -> None:
-    Path("new/small.json").rename("new/<other>.json")
+    Path("new/small.json").rename("new/other&more.json")
     result = runner.invoke(app, [*suite, "--format", fmt])
     assert result.exit_code == 1
     assert "Missing candidate" in result.output and "Missing baseline" in result.output
     if fmt == "html":
         assert result.output.startswith("<!DOCTYPE html>")
-        assert "&lt;other&gt;" in result.output and "<other>" not in result.output
+        assert "other&amp;more.json" in result.output
+        assert "other&more.json" not in result.output
     if fmt == "markdown":
         assert "| Total | Passed | Failed | Missing |" in result.output
 

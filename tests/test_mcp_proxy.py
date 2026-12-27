@@ -52,11 +52,9 @@ def proxy(log: Path, data: bytes, *options: str | Path) -> list[dict[str, Any]]:
         timeout=25,
         check=True,
     )
-    assert (
-        b'{"jsonrpc":"2.0", "method":"notifications/tools/list_changed"}\n'
-        in result.stdout
-    )
-    messages = [json.loads(line) for line in result.stdout.splitlines()]
+    lines = result.stdout.splitlines()
+    assert b'{"jsonrpc":"2.0", "method":"notifications/tools/list_changed"}' in lines
+    messages = [json.loads(line) for line in lines]
     assert [m["id"] for m in messages if "id" in m and m["id"] in (0, "list")] == [
         0,
         "list",
