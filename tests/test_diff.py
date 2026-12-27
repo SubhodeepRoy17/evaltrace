@@ -205,3 +205,133 @@ def test_root_result_diff_and_legacy_report(
     assert change.before == before and change.after == after
     legacy = report.model_dump(exclude={"result_diffs"})
     assert DiffReport.model_validate(legacy).result_diffs == []
+
+
+def test_minimal_legacy_yaml_keeps_advisory_checks(tmp_path: Path) -> None:
+    path = tmp_path / "evaltrace.yaml"
+    path.write_text("max_loops: 4\nignore_fields: [metadata.request_id]\n")
+    policy = load_policy(path)
+    assert not policy.fail_on_argument_change
+    assert not policy.fail_on_result_change
+    assert not policy.fail_on_reordered_calls
+    assert policy.max_latency_increase_pct is None
+    a, b = call("lookup", value=1), call("other")
+    updated = a.model_copy(
+        update={"args": {"value": 2}, "result": 3, "latency_ms": 100}
+    )
+    report = diff_cassettes(run(a, b), run(b, updated), policy)
+    assert report.passed and report.arg_diffs and report.result_diffs
+    assert len(report.reordered_calls) == 2 and report.latency_delta_pct == 450
+
+
+@pytest.mark.parametrize(
+    ("gate", "reason"),
+    [
+        ("fail_on_argument_change", "arguments changed"),
+        ("fail_on_result_change", "results changed"),
+        ("fail_on_reordered_calls", "Reordered calls"),
+    ],
+)
+def test_independent_call_gates(gate: str, reason: str) -> None:
+    first, second = call("lookup", value="old"), call("other")
+    new = first.model_copy(update={"args": {"value": "new"}, "result": "changed"})
+    settings = {
+        "fail_on_argument_change": False,
+        "fail_on_result_change": False,
+        "fail_on_reordered_calls": False,
+    }
+    old, candidate = run(first, second), run(second, new)
+    assert diff_cassettes(old, candidate, Policy(**settings)).passed
+    settings[gate] = True
+    report = diff_cassettes(old, candidate, Policy(**settings))
+    assert not report.passed and len(report.failures) == 1
+    assert reason in report.failures[0]
+    assert report.baseline_timeline[0].failed and report.candidate_timeline[1].failed
+    assert report.candidate_timeline[0].failed == (gate == "fail_on_reordered_calls")
+
+
+def test_scoped_wildcards_filter_before_matching_and_comparison() -> None:
+    def item(timestamp: int, request_id: str, price: int) -> ToolCallEvent:
+        event = call("quote", items=[{"timestamp": timestamp, "request_id": "visible"}])
+        event.result = {
+            "request_id": request_id,
+            "items": [{"id": timestamp, "price": price}],
+        }
+        return event
+
+    old = run(item(1, "a", 10), item(2, "b", 20))
+    new = run(item(2, "c", 10), item(1, "d", 20))
+    snapshot = new.model_dump()
+    policy = Policy(
+        ignore_fields=[
+            "args.items.*.timestamp",
+            "result.request_id",
+            "result.items.*.id",
+        ],
+        fail_on_reordered_calls=True,
+        fail_on_result_change=True,
+    )
+    report = diff_cassettes(old, new, policy)
+    assert report.passed and not report.reordered_calls
+    assert not report.arg_diffs and not report.result_diffs
+    assert new.model_dump() == snapshot
+    new.events[0].args["items"][0]["request_id"] = "changed"
+    new.events[0].result["items"][0]["price"] = 99
+    report = diff_cassettes(old, new, policy)
+    assert not report.passed
+    assert [d.path for d in report.arg_diffs] == ["/items/0/request_id"]
+    assert "/items/0/price" in {d.path for d in report.result_diffs}
+    assert all(d.path != "/items/0/id" for d in report.result_diffs)
+
+
+def test_latency_gate_uses_total_and_handles_zero_baseline() -> None:
+    policy = Policy(max_latency_increase_pct=20)
+    a, b = call("read"), call("write")
+    old = run(a, b)
+    new = run(a.model_copy(update={"latency_ms": 14}), b)
+    report = diff_cassettes(old, new, policy)
+    assert report.passed and report.latency_delta_pct == 20
+    new.events[0].latency_ms = 15
+    report = diff_cassettes(old, new, policy)
+    assert not report.passed and report.latency_delta_pct == 25
+    assert report.failures == ["Latency increased by 25% (limit 20%)"]
+    assert diff_cassettes(old, new, Policy()).passed
+    zero = run(a.model_copy(update={"latency_ms": 0}))
+    assert diff_cassettes(zero, zero, policy).passed
+    unbounded = diff_cassettes(zero, run(a), policy)
+    assert not unbounded.passed and unbounded.latency_delta_pct is None
+    assert "from zero" in unbounded.failures[0]
+    with pytest.raises(ValidationError):
+        Policy(max_latency_increase_pct=-1)
+
+
+def test_in_memory_report_masks_changes_after_grading() -> None:
+    old = call("sk-hidden", credentials={"password": "first-secret"})
+    new = call("sk-hidden", credentials={"password": "second-secret"})
+    old.result = {"rows": [{"mail": "first@example.org", "detail": "customer-123"}]}
+    new.result = {"rows": [{"mail": "second@example.org", "detail": "customer-456"}]}
+    policy = Policy(
+        fail_on_result_change=True, custom_redaction_patterns=["customer-[0-9]+"]
+    )
+    report = diff_cassettes(run(old), run(new), policy)
+    assert not report.passed and len(report.failures) == 2
+    assert len(report.result_diffs) == 2
+    for diff in report.arg_diffs + report.result_diffs:
+        assert diff.before == diff.after == diff.tool_name == "[REDACTED]"
+    assert old.args["credentials"]["password"] == "first-secret"
+    assert new.result["rows"][0]["detail"] == "customer-456"
+
+
+def test_root_result_list_and_argument_named_result_are_separate() -> None:
+    old = call("fetch", result={"id": 1})
+    old.result = [{"id": 1, "entries": [{"nonce": "a", "value": 1}]}]
+    new = call("fetch", result={"id": 2})
+    new.result = [{"id": 2, "entries": [{"nonce": "b", "value": 2}]}]
+    policy = Policy(ignore_fields=["result.*.id", "result.*.entries.*.nonce"])
+    report = diff_cassettes(run(old), run(new), policy)
+    assert [d.path for d in report.arg_diffs] == ["/result/id"]
+    assert [d.path for d in report.result_diffs] == ["/0/entries/0/value"]
+    assert not report.passed
+    policy.ignore_fields.append("args.result.id")
+    report = diff_cassettes(run(old), run(new), policy)
+    assert not report.arg_diffs and report.passed

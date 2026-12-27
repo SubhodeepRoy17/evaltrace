@@ -30,8 +30,11 @@ def _change_rows(changes: list[JsonDiff]) -> list[str]:
             if diff.change == "removed"
             else json.dumps(diff.after, sort_keys=True)
         )
+        position = f"#{diff.candidate_index + 1}"
+        if diff.baseline_index != diff.candidate_index:
+            position = f"#{diff.baseline_index + 1} -> {position}"
         rows.append(
-            f"{diff.tool_name} #{diff.candidate_index + 1} {diff.path or '<root>'}  {before} -> {after}"
+            f"{diff.tool_name} {position} {diff.path or '<root>'}  {before} -> {after}"
         )
     return rows
 
@@ -183,6 +186,15 @@ def format_html(report: DiffReport) -> str:
         f"<tr>{_cell(left, number)}{_cell(right, number)}</tr>"
         for number, (left, right) in enumerate(zip_longest(old, new), 1)
     )
+    moves = ""
+    if report.reordered_calls:
+        items = "".join(
+            f"<li><code>{escape(call.tool_name)}</code> · #{call.baseline_index + 1} → #{call.candidate_index + 1}</li>"
+            for call in report.reordered_calls
+        )
+        moves = (
+            f"<h2>Reordered calls · {len(report.reordered_calls)}</h2><ul>{items}</ul>"
+        )
     arguments = "".join(map(_change_html, report.arg_diffs))
     results = "".join(map(_change_html, report.result_diffs))
     return f"""<!DOCTYPE html>
@@ -200,6 +212,7 @@ def format_html(report: DiffReport) -> str:
 <table><thead><tr><th scope="col">Baseline · {len(old)}</th>
 <th scope="col">Candidate · {len(new)}</th></tr></thead>
 <tbody>{rows or '<tr><td colspan="2">No tool calls recorded.</td></tr>'}</tbody></table>
+{moves}
 <h2>Argument diffs · {len(report.arg_diffs)}</h2>
 {arguments or "<p>No argument changes.</p>"}
 <h2>Result diffs · {len(report.result_diffs)}</h2>

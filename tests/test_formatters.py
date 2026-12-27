@@ -103,7 +103,8 @@ def test_imported_secrets_are_masked_after_comparison(imported_traces) -> None:
     raw = report.model_dump()
     assert not report.passed and len(report.loops_detected) == 1
     (change,) = report.arg_diffs
-    assert (change.before, change.after) == ("oldPass", "newPass")
+    assert change.before == change.after == "[REDACTED]"
+    assert change.change == "changed"
     for render in (format_terminal, format_github_markdown, format_html, format_json):
         text = render(report)
         assert "[REDACTED]" in text and "/users/0/password/value" in text
@@ -140,3 +141,46 @@ def test_nested_encoded_error_stays_valid_json(baseline: str) -> None:
     assert json.loads(error) == {"data": [{"password": "[REDACTED]"}], "code": 123}
     restored = DiffReport.model_validate_json(encoded)
     assert json.loads(restored.model_dump_json())["added_calls"][0]["error"] == error
+
+
+@pytest.mark.parametrize("fmt", ["terminal", "markdown", "html", "json"])
+def test_cli_reports_all_policy_failures_and_masks_values(
+    baseline: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fmt: str
+) -> None:
+    import json
+    from evaltrace.schema import save_json
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    assert runner.invoke(app, ["init"]).exit_code == 0
+    policy = Path("evaltrace.yaml")
+    assert "fail_on_argument_change: true" in policy.read_text()
+    assert "fail_on_reordered_calls: false" in policy.read_text()
+    assert "fail_on_result_change: false" in policy.read_text()
+    assert "max_latency_increase_pct: null" in policy.read_text()
+    policy.write_text(
+        "fail_on_argument_change: true\nfail_on_result_change: true\n"
+        "fail_on_reordered_calls: true\nmax_latency_increase_pct: 10\n"
+    )
+    old = load_json(baseline)
+    old.events.append(old.events[0].model_copy(update={"tool_name": "second"}))
+    new = old.model_copy(deep=True)
+    new.events.reverse()
+    new.events[1].args["password"] = "sensitive-value"
+    new.events[1].result = {"data": ["Bearer hidden-value"]}
+    new.events[1].latency_ms = 150
+    save_json(old, "old.json")
+    save_json(new, "new.json")
+    result = runner.invoke(app, ["diff", "old.json", "new.json", "--format", fmt])
+    assert result.exit_code == 1, result.output
+    text = result.output
+    assert "Latency increased by 25% (limit 10%)" in text
+    assert "sensitive-value" not in text and "hidden-value" not in text
+    assert "[REDACTED]" in text and "/data/0" in text
+    if fmt == "json":
+        data = json.loads(text)
+        assert len(data["failures"]) == 4 and data["latency_delta_pct"] == 25
+        assert len(data["reordered_calls"]) == 2 and data["result_diffs"]
+    else:
+        assert "Reordered calls" in text and "Result diffs" in text
+        assert ("#1 → #2" if fmt == "html" else "#1 -> #2") in text

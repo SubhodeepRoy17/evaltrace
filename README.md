@@ -296,13 +296,18 @@ evaltrace diff "$base" "$next" --format json --output report.json
 ```
 
 ```text
-Evaltrace | PASS
-0 added, 0 removed, 0 reordered, 1 argument changes, 0 result changes, 0 loops, 0 failures
+Evaltrace | FAIL
+0 added, 0 removed, 0 reordered, 1 argument change, 0 result changes, 0 loops, 1 failure
 Cost +10.00%  |  Latency -10.00%
+
+Failures
+  - Tool arguments changed in 1 matched call
 
 Argument diffs
   - find_room #1 /city  "Lisbon" -> "Porto"
 ```
+
+The sample changes the city argument, so the starter policy exits 1. Set `fail_on_argument_change: false` for advisory reporting.
 
 **Check tool results.** EvalTrace compares each matched call’s result, including nested objects and arrays. JSON reports list changes in `result_diffs` with paths relative to the result. An empty path means the whole result changed. Result changes are advisory by default. Set `fail_on_result_change: true` in `evaltrace.yaml` to make them fail CI.
 
@@ -529,7 +534,7 @@ evaltrace diff examples/cassettes/baseline.json examples/cassettes/candidate.jso
   --policy evaltrace.yaml --format html --output report.html
 ```
 
-Open `report.html` in a browser. The self-contained file works offline. For the sample pair, the header shows **PASS** · cost **+10.00%** · latency **−10.00%** · **0 loops**.
+Open `report.html` in a browser. The self-contained file works offline. With the starter policy, the sample pair shows **FAIL** · cost **+10.00%** · latency **−10.00%** · **0 loops**.
 
 | Tool-call timeline | Baseline | Candidate |
 | --- | --- | --- |
@@ -569,14 +574,21 @@ Run `evaltrace init` in a new project to create `evaltrace.yaml`. It preserves e
 ```yaml
 fail_on_new_tool: true
 fail_on_missing_tool: true
+fail_on_argument_change: true
 fail_on_result_change: false
+fail_on_reordered_calls: false
 max_cost_increase_pct: 20.0
+max_latency_increase_pct: null
 max_loops: 2
 ignore_fields: []
 custom_redaction_patterns: []
 fault_seed: 0
 fault_rules: []
 ```
+
+**Compatibility.** New `Policy()` instances and `evaltrace init` enable the argument gate. With no policy, or when a YAML file omits `fail_on_argument_change`, argument changes remain advisory as in v1.2.x. Results and reordering are advisory by default. Set `max_latency_increase_pct` to a nonnegative percentage to enable the latency gate.
+
+Reports mask sensitive fields after comparison. A change can trigger a failure even when both displayed values are `[REDACTED]`. Pass `load_policy()` to `diff_cassettes` to apply custom patterns to the returned Python report.
 
 ### Replay fault rules
 
@@ -617,8 +629,11 @@ Handle timeouts with `TimeoutError`, rate limits with `evaltrace.RateLimitError`
 | --- | --- |
 | `fail_on_new_tool` | A tool name appears for the first time and this check is enabled. |
 | `fail_on_missing_tool` | A baseline tool name disappears entirely and this check is enabled. |
+| `fail_on_argument_change` | A matched call’s arguments change after ignored fields are removed. |
+| `fail_on_reordered_calls` | Matched calls change relative order. Inserting an unrelated call alone does not count. |
 | `fail_on_result_change` | A matched tool call returns a different JSON value and this check is enabled. |
 | `max_cost_increase_pct` | Total cost grows by more than the limit. Any positive cost above a zero baseline fails. |
+| `max_latency_increase_pct` | The sum of call latencies increases by more than the limit. With a zero baseline, any positive duration fails when enabled. |
 | `max_loops` | The same tool and arguments occur more than this many times, even with intervening calls. The default allows two and fails on the third. |
 
 ### Dynamic arguments and custom secrets
@@ -630,12 +645,14 @@ ignore_fields:
   - args.timestamp
   - metadata.request_id
   - args.items.trace_id
+  - result.request_id
+  - result.items.*.id
 custom_redaction_patterns:
   - 'corp-[A-Z0-9]{12}'
   - 'employee-\d+'
 ```
 
-- **Ignore during comparison.** Paths start at the tool arguments. The `args.` prefix is optional. `metadata.request_id` targets a nested argument, and `args.items.trace_id` skips the ID in each list item. Diff and fuzzy replay ignore these paths. Strict replay checks them. Calls differing only in ignored fields count toward the same loop.
+- **Ignore during comparison.** Use `args.` for arguments and `result.` for returned values. Unprefixed paths such as `metadata.request_id` still target arguments. Use `args.result.request_id` for an argument named `result`. The wildcard in `result.items.*.id` selects each list element. The shorter `result.items.id` also works. Filtered arguments drive matching, ordering, loop detection, and fuzzy replay. Result paths affect result comparison only. Strict replay checks all arguments.
 - **Mask during recording.** Custom patterns supplement built-in masks. For example, `employee-1234` becomes `[REDACTED]` in recorded text. Keep the same rules for replay and MCP sessions. Ignored fields remain in the cassette unless redacted.
 - **Check existing files.** Run `evaltrace doctor cassettes/baseline.json` to look for unmasked matches. The scan leaves the file unchanged.
 
@@ -699,13 +716,19 @@ The outputs are `steps.evaltrace.outputs.report` (runner file path) and `steps.e
 <details>
 <summary>Example PR comment · sample booking run</summary>
 
-Generated with `--format markdown` from the [baseline](examples/cassettes/baseline.json) and [candidate](examples/cassettes/candidate.json).
+Generated with the starter policy and `--format markdown` from the [baseline](examples/cassettes/baseline.json) and [candidate](examples/cassettes/candidate.json).
 
-> ## Evaltrace — PASS
+> ## Evaltrace — FAIL
 >
 > | Added | Removed | Reordered | Argument diffs | Result diffs | Loops | Cost | Latency |
 > | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 > | 0 | 0 | 0 | 1 | 0 | 0 | +10.00% | -10.00% |
+>
+> **Failures**
+>
+> ```text
+> Tool arguments changed in 1 matched call
+> ```
 >
 > <details><summary>Argument diffs (1)</summary>
 >

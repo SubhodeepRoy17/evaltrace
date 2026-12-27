@@ -3,12 +3,16 @@
 import json
 from collections import Counter, defaultdict, deque
 from decimal import Decimal
-from math import fsum
 from typing import Any, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from .policy import Policy as Policy, filter_args, load_policy as load_policy
+from .policy import (
+    Policy as Policy,
+    filter_args,
+    filter_fields,
+    load_policy as load_policy,
+)
 from .privacy import Redactor, Report, _MASK
 from .schema import Cassette, ToolCallEvent
 
@@ -181,7 +185,12 @@ def normalized_events(cassette: Cassette, policy: Policy) -> list[ToolCallEvent]
     if not policy.ignore_fields:
         return cassette.events
     return [
-        event.model_copy(update={"args": filter_args(event.args, policy.ignore_fields)})
+        event.model_copy(
+            update={
+                "args": filter_args(event.args, policy.ignore_fields),
+                "result": filter_fields(event.result, policy.ignore_fields, "result"),
+            }
+        )
         for event in cassette.events
     ]
 
@@ -208,7 +217,7 @@ def diff_cassettes(
 ) -> DiffReport:
     """Compare calls using zero-based positions. Load YAML separately with load_policy()."""
     supplied_policy = policy
-    policy = policy or Policy()
+    policy = policy or Policy(fail_on_argument_change=False)
 
     old = normalized_events(baseline, policy)
     new = normalized_events(candidate, policy)
@@ -235,9 +244,7 @@ def diff_cassettes(
     cost = percent_delta(
         baseline.metadata.total_cost_usd, candidate.metadata.total_cost_usd
     )
-    latency = percent_delta(
-        fsum(e.latency_ms for e in old), fsum(e.latency_ms for e in new)
-    )
+    latency = percent_delta(baseline.total_latency_ms, candidate.total_latency_ms)
     failures = []
     old_names = {e.tool_name for e in old}
     new_names = {e.tool_name for e in new}
@@ -247,10 +254,16 @@ def diff_cassettes(
         failures.extend(
             f"Missing tool: {name}" for name in sorted(old_names - new_names)
         )
-    if policy.fail_on_result_change and result_changes:
-        count = len({d.candidate_index for d in result_changes})
-        noun = "call" if count == 1 else "calls"
-        failures.append(f"Tool results changed in {count} matched {noun}")
+    for enabled, field, diffs in (
+        (policy.fail_on_argument_change, "arguments", changes),
+        (policy.fail_on_result_change, "results", result_changes),
+    ):
+        if enabled and diffs:
+            count = len({d.candidate_index for d in diffs})
+            noun = "call" if count == 1 else "calls"
+            failures.append(f"Tool {field} changed in {count} matched {noun}")
+    if policy.fail_on_reordered_calls and reordered:
+        failures.append(f"Reordered calls: {len(reordered)}")
     for loop in loops:
         failures.append(
             f"Loop: {loop.tool_name} called {loop.count} times with identical arguments (limit {policy.max_loops})"
@@ -261,6 +274,15 @@ def diff_cassettes(
         failures.append(
             f"Cost increased by {cost:g}% (limit {policy.max_cost_increase_pct:g}%)"
         )
+
+    limit = policy.max_latency_increase_pct
+    if limit is not None:
+        if latency is None:
+            failures.append(
+                f"Latency increased from zero to a positive duration (limit {limit:g}%)"
+            )
+        elif latency > limit:
+            failures.append(f"Latency increased by {latency:g}% (limit {limit:g}%)")
 
     loop_keys = {(loop.tool_name, _canonical(loop.args)) for loop in loops}
 
@@ -291,11 +313,13 @@ def diff_cassettes(
                 failed = enforce and event.tool_name not in other_names
             if index in moved:
                 labels.append("Reordered")
+                failed |= policy.fail_on_reordered_calls
             if index in changed:
                 labels.append("Args changed")
+                failed |= policy.fail_on_argument_change
             if index in result_changed:
                 labels.append("Result changed")
-                failed = policy.fail_on_result_change
+                failed |= policy.fail_on_result_change
             if (
                 candidate_side
                 and loop_keys
@@ -313,14 +337,17 @@ def diff_cassettes(
             )
         return calls
 
-    return DiffReport(
+    def counted(count: int, noun: str) -> str:
+        return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+    report = DiffReport(
         baseline_timeline=timeline(old, candidate_side=False),
         candidate_timeline=timeline(new, candidate_side=True),
         passed=not failures,
         summary=(
             f"{len(added)} added, {len(removed)} removed, {len(reordered)} reordered, "
-            f"{len(changes)} argument changes, {len(result_changes)} result changes, "
-            f"{len(loops)} loops, {len(failures)} failures"
+            f"{counted(len(changes), 'argument change')}, {counted(len(result_changes), 'result change')}, "
+            f"{counted(len(loops), 'loop')}, {counted(len(failures), 'failure')}"
         ),
         added_calls=added,
         removed_calls=removed,
@@ -332,3 +359,6 @@ def diff_cassettes(
         latency_delta_pct=latency,
         failures=failures,
     ).with_policy(supplied_policy)
+    # Grade the original values first. Python callers must also receive masked
+    # entries, including values extracted from below sensitive parent keys.
+    return report.model_copy(update=report._display_fields(Redactor(policy.patterns)))
