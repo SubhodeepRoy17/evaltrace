@@ -281,7 +281,7 @@ evaltrace merge examples/cassettes/baseline.json examples/cassettes/candidate.js
 
 - **Inspect** shows a timeline with bars scaled to the slowest call. `--full` expands masked previews. A dash means per-call usage is unavailable.
 - **Stats** ranks up to ten tools by call count, averages latency across calls, and shows loop hotspots per cassette.
-- **Merge** takes two or more files, preserves input order, renumbers calls, and sums tokens, cost, and call latency. Overlapping calls each count in full.
+- **Merge** takes two or more files, preserves input order, renumbers calls, and sums tokens, cost, and call latency. Overlapping calls each count in full. Merges, stats, and suite summaries add dollar amounts as decimals before converting the total to a JSON number.
 
 ### Diffing & Regression Gates
 

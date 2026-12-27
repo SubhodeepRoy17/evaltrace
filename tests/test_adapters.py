@@ -9,7 +9,10 @@ from evaltrace.adapters import (
     import_jsonl,
     merge_cassettes,
 )
-from evaltrace.schema import load_json
+from evaltrace.diff import diff_cassettes
+from evaltrace.policy import Policy
+from evaltrace.schema import Cassette, CassetteMetadata, load_json, save_json
+from evaltrace.suite import collect_stats, compare_suite
 
 
 def test_import_tool_log(tmp_path: Path) -> None:
@@ -87,3 +90,24 @@ def test_merge_preserves_order_and_inputs(
     assert merged.metadata.total_cost_usd == pytest.approx(0.021)
     assert merged.total_latency_ms == 190
     assert merged.metadata.model == "mixed" and merged.metadata.prompt_hash == ""
+
+
+def test_merged_cost_at_policy_limit(tmp_path: Path) -> None:
+    def run(cost: float) -> Cassette:
+        return Cassette(metadata=CassetteMetadata(total_cost_usd=cost))
+
+    baseline = run(0.25)
+    merged = merge_cassettes([run(0.10), run(0.20)])
+    report = diff_cassettes(baseline, merged)
+    assert report.passed and report.cost_delta_pct == 20
+    above = merge_cassettes([run(0.10), run(0.200001)])
+    assert not diff_cassettes(baseline, above).passed
+
+    before, after = tmp_path / "before", tmp_path / "after"
+    for name, cost in [("a.json", 0.10), ("b.json", 0.20)]:
+        save_json(run(0.125), before / name)
+        save_json(run(cost), after / name)
+    summary = compare_suite(before, after, Policy()).summary
+    assert summary.cost_delta_pct == 20
+    assert summary.candidate_cost_usd == merged.metadata.total_cost_usd == 0.30
+    assert collect_stats(after, Policy()).total_cost_usd == 0.30

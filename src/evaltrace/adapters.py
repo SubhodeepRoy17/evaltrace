@@ -3,10 +3,9 @@
 import json
 import re
 from datetime import UTC, datetime
-from math import fsum
 from pathlib import Path
 
-from .schema import Cassette, CassetteMetadata, ToolCallEvent
+from .schema import Cassette, CassetteMetadata, ToolCallEvent, sum_costs
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -105,7 +104,7 @@ def merge_cassettes(cassettes: list[Cassette]) -> Cassette:
         else "",
         timestamp=first.timestamp,
         total_tokens=sum(run.total_tokens for run in runs),
-        total_cost_usd=fsum(run.total_cost_usd for run in runs),
+        total_cost_usd=sum_costs(run.total_cost_usd for run in runs),
     )
     calls = (event for cassette in cassettes for event in cassette.events)
     events = [
