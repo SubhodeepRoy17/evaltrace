@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from random import Random
+from threading import Lock
 from typing import Any, Literal
 
 from pydantic import JsonValue
@@ -103,6 +104,7 @@ class _Replayer:
         rules: list[FaultRule],
         seed: int,
     ) -> None:
+        self.lock = Lock()
         self.rules = rules
         self.calls: Counter[str] = Counter()
         self.random = Random(seed)
@@ -142,6 +144,14 @@ class _Replayer:
         self, tool_name: str, args: dict[str, JsonValue], digest: str | None
     ) -> JsonValue:
         filtered = filter_args(args, self.paths, self.ignored)
+        # A copied Context shares the cursor, fault counters and seeded RNG.
+        # Select and consume one event atomically even for repeated fuzzy calls.
+        with self.lock:
+            return self._consume(tool_name, filtered, digest)
+
+    def _consume(
+        self, tool_name: str, filtered: dict[str, JsonValue], digest: str | None
+    ) -> JsonValue:
         actual = _canonical(filtered)
         for index, event in enumerate(self.remaining):
             if event.tool_name == tool_name and _canonical(event.args) == actual:
@@ -214,11 +224,12 @@ def replay(
     token = _active_replay.set(player)
     try:
         yield
-        # Avoid reporting a second failure if the caller handled a mismatch.
-        if player.remaining and not player.mismatched:
-            event = player.remaining[0]
-            raise CassetteMismatchError(
-                f"Expected {_describe(event.tool_name, event.args, player.safe)}\nActual <end of replay>"
-            )
+        with player.lock:
+            # Avoid reporting a second failure if the caller handled a mismatch.
+            if player.remaining and not player.mismatched:
+                event = player.remaining[0]
+                raise CassetteMismatchError(
+                    f"Expected {_describe(event.tool_name, event.args, player.safe)}\nActual <end of replay>"
+                )
     finally:
         _active_replay.reset(token)

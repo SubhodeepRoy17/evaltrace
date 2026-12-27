@@ -1,13 +1,16 @@
 """Capture tool calls in the current execution context."""
 
 import inspect
+from _thread import LockType
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
+from threading import Lock
 from time import perf_counter_ns
-from typing import Any, NamedTuple, ParamSpec, TypeVar, cast, overload
+from typing import Any, ParamSpec, TypeVar, cast, overload
 
 from pydantic import JsonValue
 
@@ -27,10 +30,12 @@ _R = TypeVar("_R")
 _Metadata = Mapping[str, Any] | Callable[..., Mapping[str, Any]]
 
 
-class _Recording(NamedTuple):
+@dataclass(slots=True)
+class _Recording:
     cassette: Cassette
     patterns: _Patterns
-    key: bytes | None
+    key: bytes | None = field(repr=False)
+    lock: LockType = field(default_factory=Lock)
 
 
 _active: ContextVar[_Recording | None] = ContextVar("evaltrace", default=None)
@@ -43,7 +48,11 @@ def record(
     *,
     policy: Policy | None = None,
 ) -> Iterator[Cassette]:
-    """Save a cassette on exit, including when a tool exception escapes."""
+    """Save a cassette on exit, including when a tool exception escapes.
+
+    Child tasks and explicitly copied contexts share this session. Join all
+    workers before leaving the block so their tool outcomes are complete.
+    """
     patterns = (policy or project_policy()).patterns
     info = CassetteMetadata.model_validate({} if metadata is None else metadata)
     cassette = Cassette(
@@ -125,32 +134,33 @@ def _snapshot_metadata(
 
 @contextmanager
 def _capture(
-    cassette: Cassette,
-    patterns: _Patterns,
-    key: bytes | None,
+    session: _Recording,
     name: str,
     metadata: _Metadata | None,
     func: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Iterator[ToolCallEvent]:
-    info = _snapshot_metadata(metadata, args, kwargs, patterns)
-    snapshot, digest = _snapshot_args(func, args, kwargs, patterns, key)
-    event = ToolCallEvent(
-        id=str(len(cassette.events) + 1),
-        tool_name=name,
-        metadata=info,
-        args=snapshot,
-        args_fingerprint=digest,
-    )
-    # Reserve the position before execution so concurrent calls keep invocation order.
-    cassette.events.append(event)
+    info = _snapshot_metadata(metadata, args, kwargs, session.patterns)
+    snapshot, digest = _snapshot_args(func, args, kwargs, session.patterns, session.key)
+    # Copied contexts share the same list. Reserve the ID and position together,
+    # then let each tool finish its own event without holding a lock across I/O.
+    with session.lock:
+        events = session.cassette.events
+        event = ToolCallEvent(
+            id=str(len(events) + 1),
+            tool_name=name,
+            metadata=info,
+            args=snapshot,
+            args_fingerprint=digest,
+        )
+        events.append(event)
     start = perf_counter_ns()
     try:
         yield event
     except BaseException as exc:
         try:
-            event.error = _scrub_text(f"{type(exc).__name__}: {exc}", patterns)
+            event.error = _scrub_text(f"{type(exc).__name__}: {exc}", session.patterns)
         except Exception:
             event.error = type(exc).__name__
         raise
@@ -213,7 +223,7 @@ def trace(
             session = _active.get()
             if session is None:
                 return await func(*args, **kwargs)
-            with _capture(*session, tool_name, metadata, func, args, kwargs) as event:
+            with _capture(session, tool_name, metadata, func, args, kwargs) as event:
                 result = await func(*args, **kwargs)
             event.result = redact(result, patterns=session.patterns)
             return result
@@ -235,7 +245,7 @@ def trace(
         session = _active.get()
         if session is None:
             return func(*args, **kwargs)
-        with _capture(*session, tool_name, metadata, func, args, kwargs) as event:
+        with _capture(session, tool_name, metadata, func, args, kwargs) as event:
             result = func(*args, **kwargs)
         event.result = redact(result, patterns=session.patterns)
         return result
