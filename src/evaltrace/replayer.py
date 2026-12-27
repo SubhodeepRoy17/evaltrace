@@ -1,6 +1,7 @@
 """Deterministic playback of recorded tool calls."""
 
 import ast
+import hmac
 import json
 from collections import Counter, deque
 from collections.abc import Iterable, Iterator
@@ -14,7 +15,7 @@ from typing import Any, Literal
 from pydantic import JsonValue
 
 from .policy import FaultRule, Policy, filter_args, project_policy
-from .privacy import Redactor, fingerprint_key, fingerprint_matches
+from .privacy import Redactor, fingerprint_key
 from .schema import Cassette, load_json
 
 _DEFAULT_VOLATILE = frozenset({"timestamp", "uuid", "request_id"})
@@ -45,6 +46,28 @@ _ERROR_TYPES = {
 
 class CassetteMismatchError(Exception):
     """A call differs from the cassette, is missing, or is unexpected."""
+
+
+def verify_fingerprint(
+    expected: str | None, actual: str | None, key: bytes | None, safe: Redactor
+) -> None:
+    """Verify a matched event before consumption in strict, fuzzy and MCP replay."""
+    if expected is None:
+        return  # Legacy or unmasked event.
+    if not key or not key.strip():
+        message = (
+            "A fingerprint key is required to verify this fingerprinted cassette. "
+            "Set EVALTRACE_FINGERPRINT_KEY for replay, including fuzzy mode."
+        )
+    elif actual is None or not hmac.compare_digest(expected, actual):
+        message = (
+            "Credential fingerprint mismatch. Check the recording key and masked "
+            "arguments, including fields ignored by fuzzy replay."
+        )
+    else:
+        return
+    # Never interpolate tool inputs, key material or digests into diagnostics.
+    raise CassetteMismatchError(safe.text(message))
 
 
 class InjectedFault(Exception):
@@ -108,7 +131,7 @@ class _Replayer:
         self.rules = rules
         self.calls: Counter[str] = Counter()
         self.random = Random(seed)
-        self.key = None if fuzzy else fingerprint_key()
+        self.key = fingerprint_key()
         self.patterns = policy.patterns
         self.safe = Redactor(self.patterns)
         self.paths = policy.ignore_fields if fuzzy else []
@@ -155,11 +178,13 @@ class _Replayer:
         actual = _canonical(filtered)
         for index, event in enumerate(self.remaining):
             if event.tool_name == tool_name and _canonical(event.args) == actual:
-                if not fingerprint_matches(event.args_fingerprint, digest, self.key):
-                    self.mismatched = True
-                    raise CassetteMismatchError(
-                        f"Credential fingerprint mismatch for tool {self.safe.text(tool_name)!r}"
+                try:
+                    verify_fingerprint(
+                        event.args_fingerprint, digest, self.key, self.safe
                     )
+                except CassetteMismatchError:
+                    self.mismatched = True
+                    raise
                 # Consume even failed calls. Repeated fuzzy matches use recording order.
                 del self.remaining[index]
                 if self.rules:
@@ -177,6 +202,11 @@ class _Replayer:
             if self.fuzzy:
                 candidate = next(
                     (e for e in self.remaining if e.tool_name == tool_name), candidate
+                )
+            if candidate.args_fingerprint:
+                # Replay may lack the recording policy that identified the secret.
+                raise CassetteMismatchError(
+                    self.safe.text("Tool or argument mismatch for a fingerprinted call.")
                 )
             expected = _describe(candidate.tool_name, candidate.args, self.safe)
         raise CassetteMismatchError(
@@ -200,6 +230,11 @@ def replay(
     seed: int | None = None,
 ) -> Iterator[None]:
     """Replay all calls once. Fuzzy mode ignores volatile keys at any depth.
+
+    Both modes require the original EVALTRACE_FINGERPRINT_KEY for fingerprinted
+    events. Fuzzy filtering selects the first matching event in recording order.
+    Verification covers masked values before filtering, including ignored fields.
+    A failed check leaves that event pending and never tries another candidate.
 
     Explicit fault rules replace the policy rules. Pass [] to turn faults off.
     The first triggered rule overrides the recorded outcome after matching.

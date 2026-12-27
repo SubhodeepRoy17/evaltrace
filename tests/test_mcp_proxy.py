@@ -386,24 +386,67 @@ def test_live_http_errors_scrub_nested_data(
     assert "rawToken" not in json.dumps(reply)
 
 
-def test_mcp_fingerprint_verification(remote, tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("transport", ["stdio", "http", "offline"])
+def test_mcp_fingerprint_verification(
+    remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: str
+) -> None:
     url, requests = remote
     path = tmp_path / "secure.json"
-    monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "fake-hmac-key")
-    http_proxy(url, call(1, "apply", password="first-pass"), "--record", str(path))
-    assert (
-        "first-pass" not in path.read_text() and "fake-hmac-key" not in path.read_text()
+    env = "EVALTRACE_FINGERPRINT_KEY"
+    key = "fake-hmac-key"
+    monkeypatch.setenv(env, key)
+    http_proxy(
+        url, _SETUP + call(1, "apply", password="first-pass"), "--record", str(path)
     )
-    messages = http_proxy(
-        url,
-        call(2, "apply", password="other-pass")
-        + call(3, "apply", password="first-pass"),
-        "--replay",
-        str(path),
-    )
-    assert "fingerprint" in messages[0]["error"]["message"]
-    assert "other-pass" not in json.dumps(messages)
-    assert "result" in messages[1] and len(requests) == 1
+    requests.clear()
+    digest = load_json(path).events[0].args_fingerprint
+    assert digest
+    assert "first-pass" not in path.read_text() and key not in path.read_text()
+
+    for supplied in (None, "  ", "wrong-test-key", key):
+        if supplied is None:
+            monkeypatch.delenv(env)
+        else:
+            monkeypatch.setenv(env, supplied)
+        data = call(2, "apply", password="first-pass")
+        if supplied == key:
+            data = (
+                call(3, "apply", password="other-pass")
+                + call(4, "apply", value=key)
+                + data
+            )
+        notification = json.loads(call(0, "apply", password="first-pass"))
+        del notification["id"]
+        data = json.dumps(notification).encode() + b"\n" + data
+        if transport == "stdio":
+            log = tmp_path / "server.log"
+            replies = proxy(log, _SETUP + data, "--replay-path", path)
+            assert log.read_bytes() == _SETUP
+            replies = [row for row in replies if row.get("id") in (2, 3, 4)]
+        elif transport == "http":
+            replies = http_proxy(url, data, "--replay", str(path))
+        else:
+            result = CliRunner().invoke(
+                app, ["proxy", "--replay", str(path)], input=data
+            )
+            assert result.exit_code == 0, result.output
+            replies = [json.loads(line) for line in result.stdout.splitlines()]
+        assert not requests
+        error = replies[0]["error"]
+        assert error["code"] == -32000
+        reason = (
+            "fingerprint mismatch"
+            if supplied and supplied.strip()
+            else "fingerprint key is required"
+        )
+        assert reason in error["message"]
+        assert all(
+            secret not in json.dumps(replies)
+            for secret in (key, "wrong-test-key", "first-pass", "other-pass", digest)
+        )
+        if supplied == key:
+            assert replies[1]["error"]["code"] == -32000
+            assert replies[2]["id"] == 2 and "result" in replies[2]
 
 
 def rpc(rpc_id: int | str, method: str, **params: Any) -> bytes:

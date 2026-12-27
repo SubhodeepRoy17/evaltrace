@@ -159,8 +159,8 @@ EVALTRACE_MODE=off python agent.py
 
 ## Security & Privacy Limitations
 
-- **Strict replay compares sanitized arguments.** Different passwords or API keys can both become `[REDACTED]` and match by default. To detect changes, set `EVALTRACE_FINGERPRINT_KEY` to the same private, randomly generated secret before recording and strict replay. Keep it in your local or CI secret store and out of version control.
-- **Fingerprinting is opt-in.** For calls with masked JSON arguments, EvalTrace stores one HMAC-SHA-256 digest in `args_fingerprint`. A changed credential or wrong key causes a mismatch. An unset or empty key, fuzzy replay, and older events without fingerprints use sanitized matching only. Re-record older cassettes to enable verification. The MCP proxy also checks fingerprints when configured.
+- **Fingerprinting is opt-in when recording.** Set `EVALTRACE_FINGERPRINT_KEY` to a private, randomly generated secret before recording. EvalTrace stores one HMAC-SHA-256 digest of masked argument values in `args_fingerprint`. Keep the key in your local or CI secret store. Events without a fingerprint still use sanitized matching, so different passwords can both match `[REDACTED]`. Re-record older cassettes to enable verification.
+- **Verification is mandatory for fingerprinted events.** Strict, fuzzy, and MCP replay require the original key. A missing, blank, or incorrect key or changed credential rejects the call without consuming the event or running the tool. Fuzzy replay checks the first matching event in recording order, including masked values in ignored fields. Keep the same redaction rules for recording and replay.
 - **Replay returns the stored result.** The live caller gets the original result. EvalTrace redacts recognized credentials and custom pattern matches before storage, so replay intentionally returns masked values in their place. Review cassettes with `evaltrace doctor` before sharing. Unrecognized sensitive data can still appear in recordings.
 
 ## Terminal Command Reference
@@ -520,7 +520,7 @@ Agent <--> |          EvalTrace          | <--> Cassette JSON
 
 ### Replay and reports
 
-**Strict replay** checks the tool name, sanitized bound JSON arguments, and call order. See [credential fingerprinting](#security--privacy-limitations) for optional verification. A changed, extra, or missing call raises `CassetteMismatchError`. Each recorded call can be consumed once.
+**Strict replay** checks the tool name, sanitized bound JSON arguments, call order, and any recorded [credential fingerprint](#security--privacy-limitations). A changed, extra, or missing call raises `CassetteMismatchError`. Each recorded call can be consumed once.
 
 <details>
 <summary>Fuzzy replay with volatile arguments</summary>

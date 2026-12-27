@@ -445,31 +445,105 @@ def test_strict_fingerprints_are_deterministic_and_private(
     assert live == [1, 1]
 
 
-def test_async_fingerprint_scope_and_wrong_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("mode", ["strict", "fuzzy"])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_replay_requires_fingerprint_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, asynchronous: bool
 ) -> None:
-    path = tmp_path / "async.json"
+    path = tmp_path / "protected.json"
+    env = "EVALTRACE_FINGERPRINT_KEY"
+    key = "original-test-key"
+    live = []
 
     @trace
-    async def read(value: str) -> str:
+    def sync_tool(password: str) -> str:
+        live.append(password)
         return "saved"
 
+    @trace
+    async def async_tool(password: str) -> str:
+        live.append(password)
+        return "saved"
+
+    async def invoke(password: str) -> str:
+        return await async_tool(password) if asynchronous else sync_tool(password)
+
     async def exercise() -> None:
-        monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "original")
-        with record(path):
-            await read("sk-first")
-        with replay(path):
-            assert await read("sk-first") == "saved"
-        monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "rotated")
-        with pytest.raises(CassetteMismatchError, match="fingerprint"), replay(path):
-            await read("sk-first")
-        with replay(path, mode="fuzzy"):
-            assert await read("sk-second") == "saved"
-        monkeypatch.delenv("EVALTRACE_FINGERPRINT_KEY")
-        with replay(path):
-            assert await read("sk-second") == "saved"
+        monkeypatch.setenv(env, key)
+        with record(path) as cassette:
+            await invoke("original-password")
+        digest = cassette.events[0].args_fingerprint
+        assert digest
+        secrets = [
+            key,
+            "rotated-test-key",
+            "original-password",
+            "other-password",
+            digest,
+        ]
+
+        for supplied in (None, "", "  \t", "rotated-test-key", key):
+            if supplied is None:
+                monkeypatch.delenv(env)
+            else:
+                monkeypatch.setenv(env, supplied)
+            password = "other-password" if supplied == key else "original-password"
+            reason = (
+                "fingerprint mismatch"
+                if supplied and supplied.strip()
+                else "fingerprint key is required"
+            )
+            with replay(path, mode):
+                with pytest.raises(CassetteMismatchError, match=reason) as caught:
+                    await invoke(password)
+                assert all(value not in str(caught.value) for value in secrets)
+                if supplied == key:
+                    # A failed check must leave the original event available.
+                    assert await invoke("original-password") == "saved"
+        assert live == ["original-password"]
 
     asyncio.run(exercise())
+
+
+def test_fingerprint_mismatch_without_recording_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evaltrace.policy import Policy
+
+    path = tmp_path / "custom.json"
+    monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "test-key")
+
+    @trace
+    def read(value: str) -> str:
+        return "saved"
+
+    with record(path, policy=Policy(custom_redaction_patterns=["internal-[0-9]+"])):
+        read("internal-123")
+    with replay(path, policy=Policy()):
+        with pytest.raises(CassetteMismatchError) as caught:
+            read("internal-123")
+        assert "internal-123" not in str(caught.value)
+
+
+def test_fuzzy_verifies_masked_values_before_filtering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "test-key")
+    path = tmp_path / "filtered.json"
+
+    @trace
+    def lookup(request_id: str) -> int:
+        return 42
+
+    with record(path):
+        lookup("sk-first")
+        lookup("sk-second")
+    with replay(path, mode="fuzzy"):
+        # Neither a missing digest nor a later matching digest may bypass the first.
+        for value in ("unmasked", "sk-second"):
+            with pytest.raises(CassetteMismatchError, match="fingerprint mismatch"):
+                lookup(value)
+        assert lookup("sk-first") == lookup("sk-second") == 42
 
 
 def test_fingerprint_of_wrapped_password(

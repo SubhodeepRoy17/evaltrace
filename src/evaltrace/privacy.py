@@ -40,9 +40,9 @@ def _scrub_text(text: str, patterns: _Patterns) -> str:
 
 
 def fingerprint_key() -> bytes | None:
-    """Read once per session. An unset or empty key disables fingerprinting."""
+    """Read once per session. Preserve significant whitespace in nonblank keys."""
     key = os.environ.get("EVALTRACE_FINGERPRINT_KEY")
-    return key.encode() if key else None
+    return key.encode() if key and key.strip() else None
 
 
 def _scrub(
@@ -119,16 +119,6 @@ def snapshot_arguments(
     # JSON escapes embedded newlines; sorting makes dict insertion order irrelevant.
     data = "\n".join(sorted(masked)).encode()
     return snapshot, hmac.digest(key, data, "sha256").hex()
-
-
-def fingerprint_matches(
-    expected: str | None, actual: str | None, key: bytes | None
-) -> bool:
-    # Legacy recordings have no fingerprint. Never silently accept a missing
-    # actual digest when verification is enabled and the recording has one.
-    if key is None or expected is None:
-        return True
-    return actual is not None and hmac.compare_digest(expected, actual)
 
 
 def redact(value: Any, *, patterns: _Patterns | None = None) -> JsonValue:

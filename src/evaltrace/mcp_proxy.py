@@ -19,12 +19,8 @@ import yaml
 
 from .mcp_http import HTTPTransport
 from .policy import project_policy
-from .privacy import (
-    Redactor,
-    fingerprint_key,
-    fingerprint_matches,
-    snapshot_arguments,
-)
+from .privacy import Redactor, fingerprint_key, snapshot_arguments
+from .replayer import CassetteMismatchError, verify_fingerprint
 from .schema import (
     Cassette,
     MCPInteraction,
@@ -102,7 +98,14 @@ class _Session:
     def request(
         self, request: dict[str, Any], *, offline: bool = False
     ) -> bytes | None:
-        """Return a local reply, or None for passthrough and notifications."""
+        """Return bytes for local handling (empty for silence), None to forward."""
+        if (
+            self.remaining is not None
+            and request.get("method") == "tools/call"
+            and "id" not in request
+        ):
+            # A notification cannot get a reply and must never reach a live tool.
+            return b""
         if "id" not in request or (self.recording is None and self.remaining is None):
             return None
         rpc_id = request["id"]
@@ -173,12 +176,16 @@ class _Session:
             expected != json.dumps(args, sort_keys=True)
             and expected != json.dumps(self.safe.clean(args), sort_keys=True)
         ):
+            if event.args_fingerprint:
+                return _error("Cassette mismatch: expected a fingerprinted tool call")
             return _error(
                 f"Cassette mismatch: expected {self.safe.text(event.tool_name)} {self.safe.clean(event.args)}, "
                 f"got {self.safe.text(name)} {self.safe.clean(args)}"
             )
-        if not fingerprint_matches(event.args_fingerprint, digest, self.key):
-            return _error("Cassette mismatch: credential fingerprint mismatch")
+        try:
+            verify_fingerprint(event.args_fingerprint, digest, self.key, self.safe)
+        except CassetteMismatchError as exc:
+            return _error(f"Cassette mismatch: {exc}")
         self.remaining.popleft()
         if event.error is None:
             return {"result": event.result}
@@ -271,12 +278,6 @@ def _client_pump(transport: HTTPTransport | None, session: _Session) -> None:
                 sys.stdout.buffer,
                 b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON-RPC message"}}\n',
             )
-            continue
-        if (
-            session.remaining is not None
-            and request.get("method") == "tools/call"
-            and "id" not in request
-        ):
             continue
         if (reply := session.request(request, offline=transport is None)) is not None:
             _write(sys.stdout.buffer, reply)
