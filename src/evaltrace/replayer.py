@@ -156,6 +156,7 @@ class _Replayer:
         self.fuzzy = fuzzy
         self.ignored = ignored
         self.mismatched = False
+        self.closed = False
 
     def _inject(self, tool_name: str) -> None:
         index = self.calls[tool_name]
@@ -180,6 +181,9 @@ class _Replayer:
         # A copied Context shares the cursor, fault counters and seeded RNG.
         # Select and consume one event atomically even for repeated fuzzy calls.
         with self.lock:
+            if self.closed:
+                # A child with a copied context must never fall back to live I/O.
+                raise CassetteMismatchError(self.safe.text("Replay session is closed."))
             return self._consume(tool_name, filtered, digest)
 
     def _consume(
@@ -249,6 +253,7 @@ def replay(
     and verifies the digest of masked values computed before filtering.
     A failed check leaves that event pending and never tries another candidate.
     Events without fingerprints retain sanitized matching in both modes.
+    Join child tasks before exit. Late calls in copied contexts fail closed.
 
     Explicit fault rules replace the policy rules. Pass [] to turn faults off.
     The first triggered rule overrides the recorded outcome after matching.
@@ -271,11 +276,16 @@ def replay(
         settings.fault_seed if seed is None else seed,
     )
     token = _active_replay.set(player)
+    completed = False
     try:
         yield
+        completed = True
+    finally:
+        _active_replay.reset(token)
         with player.lock:
+            player.closed = True
             # Avoid reporting a second failure if the caller handled a mismatch.
-            if player.remaining and not player.mismatched:
+            if completed and player.remaining and not player.mismatched:
                 if player.hide_details:
                     raise CassetteMismatchError(
                         player.safe.text(
@@ -286,5 +296,3 @@ def replay(
                 raise CassetteMismatchError(
                     f"Expected {_describe(event.tool_name, event.args, player.safe)}\nActual <end of replay>"
                 )
-    finally:
-        _active_replay.reset(token)

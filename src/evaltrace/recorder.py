@@ -16,6 +16,7 @@ from pydantic import JsonValue
 
 from .policy import Policy, project_policy
 from .privacy import (
+    Redactor,
     _Patterns,
     _scrub_text,
     fingerprint_key,
@@ -36,6 +37,18 @@ class _Recording:
     patterns: _Patterns
     key: bytes | None = field(repr=False)
     lock: LockType = field(default_factory=Lock)
+    pending: set[str] = field(default_factory=set)
+    closed: bool = False
+
+    def finish(self, path: str | Path) -> None:
+        # Copied contexts can outlive their owner. Never persist an unfinished
+        # call as a successful null result or wait for a suspended child here.
+        with self.lock:
+            self.closed = True
+            if self.pending:
+                events = self.cassette.events
+                events[:] = [event for event in events if event.id not in self.pending]
+        save_json(self.cassette, path)
 
 
 _active: ContextVar[_Recording | None] = ContextVar("evaltrace", default=None)
@@ -51,7 +64,8 @@ def record(
     """Save a cassette on exit, including when a tool exception escapes.
 
     Child tasks and explicitly copied contexts share this session. Join all
-    workers before leaving the block so their tool outcomes are complete.
+    workers before leaving the block. Calls still in progress at exit are
+    omitted and later calls in inherited contexts run without recording.
     """
     patterns = (policy or project_policy()).patterns
     info = CassetteMetadata.model_validate({} if metadata is None else metadata)
@@ -63,17 +77,18 @@ def record(
             }
         )
     )
-    token = _active.set(_Recording(cassette, patterns, fingerprint_key()))
+    session = _Recording(cassette, patterns, fingerprint_key())
+    token = _active.set(session)
     try:
         yield cassette
     except BaseException as exc:
         try:
-            save_json(cassette, path)
+            session.finish(path)
         except Exception as write_error:
             exc.add_note(f"Could not save cassette: {write_error}")
         raise
     else:
-        save_json(cassette, path)
+        session.finish(path)
     finally:
         _active.reset(token)
 
@@ -140,7 +155,7 @@ def _capture(
     func: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> Iterator[ToolCallEvent]:
+) -> Iterator[Callable[[Any], None]]:
     info = _snapshot_metadata(metadata, args, kwargs, session.patterns)
     snapshot, digest = _snapshot_args(func, args, kwargs, session.patterns, session.key)
     # Copied contexts share the same list. Reserve the ID and position together,
@@ -154,18 +169,30 @@ def _capture(
             args=snapshot,
             args_fingerprint=digest,
         )
-        events.append(event)
+        if not session.closed:
+            session.pending.add(event.id)
+            events.append(event)
+
+    def complete(result: Any) -> None:
+        # Keep snapshotting inside the pending interval, outside tool latency.
+        event.latency_ms = (perf_counter_ns() - start) / 1_000_000
+        event.result = redact(result, patterns=session.patterns)
+
     start = perf_counter_ns()
     try:
-        yield event
+        yield complete
     except BaseException as exc:
+        event.latency_ms = (perf_counter_ns() - start) / 1_000_000
         try:
-            event.error = _scrub_text(f"{type(exc).__name__}: {exc}", session.patterns)
+            event.error = Redactor(session.patterns).text(
+                f"{type(exc).__name__}: {exc}"
+            )
         except Exception:
             event.error = type(exc).__name__
         raise
     finally:
-        event.latency_ms = (perf_counter_ns() - start) / 1_000_000
+        with session.lock:
+            session.pending.discard(event.id)
 
 
 @overload
@@ -221,11 +248,11 @@ def trace(
                     ),
                 )
             session = _active.get()
-            if session is None:
+            if session is None or session.closed:
                 return await func(*args, **kwargs)
-            with _capture(session, tool_name, metadata, func, args, kwargs) as event:
+            with _capture(session, tool_name, metadata, func, args, kwargs) as complete:
                 result = await func(*args, **kwargs)
-            event.result = redact(result, patterns=session.patterns)
+                complete(result)
             return result
 
         async_wrapper.__evaltrace_metadata__ = metadata
@@ -243,11 +270,11 @@ def trace(
                 ),
             )
         session = _active.get()
-        if session is None:
+        if session is None or session.closed:
             return func(*args, **kwargs)
-        with _capture(session, tool_name, metadata, func, args, kwargs) as event:
+        with _capture(session, tool_name, metadata, func, args, kwargs) as complete:
             result = func(*args, **kwargs)
-        event.result = redact(result, patterns=session.patterns)
+            complete(result)
         return result
 
     wrapper.__evaltrace_metadata__ = metadata

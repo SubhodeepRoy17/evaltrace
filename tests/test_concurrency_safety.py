@@ -275,3 +275,178 @@ def test_concurrent_mismatches_are_private_and_do_not_consume_calls(
                 assert secret not in message
         # The original imported call remains first after every failed attempt.
         assert mismatch(_WORKERS).split("\nActual ")[0] == expected_text
+
+
+def test_cancellation_restores_session_in_same_task(tmp_path: Path) -> None:
+    interrupted = tmp_path / "interrupted.json"
+    healthy = tmp_path / "healthy.json"
+    live = []
+
+    @trace
+    async def fetch(index: int) -> int:
+        live.append(index)
+        if index == 0:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel("Bearer cancelled-token")
+            await asyncio.sleep(0)
+        return index
+
+    async def exercise() -> None:
+        with pytest.raises(asyncio.CancelledError), record(interrupted):
+            await fetch(0)
+        assert recorder._active.get() is None
+        (event,) = load_json(interrupted).events
+        assert event.error == "CancelledError: [REDACTED]"
+        assert event.result is None
+
+        with record(healthy):
+            await fetch(1)
+            await fetch(2)
+        with pytest.raises(asyncio.CancelledError), replay(healthy):
+            assert await fetch(1) == 1
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+        assert replayer._active_replay.get() is None
+        with replay(healthy):
+            assert [await fetch(i) for i in (1, 2)] == [1, 2]
+
+    asyncio.run(exercise())
+    assert live == [0, 1, 2]
+
+
+def test_children_cannot_mutate_closed_sessions(tmp_path: Path) -> None:
+    path = tmp_path / "children.json"
+    live = []
+
+    class Abort(BaseException):
+        pass
+
+    async def exercise() -> None:
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        @trace
+        def identify(index: int) -> int:
+            live.append(index)
+            return index
+
+        @trace
+        async def delayed() -> int:
+            started.set()
+            await resume.wait()
+            return identify(2)
+
+        with pytest.raises(Abort), record(path) as cassette:
+            child = asyncio.create_task(delayed())
+            await started.wait()
+            identify(1)
+            raise Abort()
+        resume.set()
+        assert await child == 2
+        assert recorder._active.get() is None
+        assert load_json(path) == cassette
+        assert [e.result for e in cassette.events] == [1]
+
+        async def inherited() -> int:
+            await resume.wait()
+            return identify(1)
+
+        resume.clear()
+        with pytest.raises(Abort), replay(path):
+            late = asyncio.create_task(inherited())
+            raise Abort()
+        resume.set()
+        with pytest.raises(CassetteMismatchError, match="closed"):
+            await late
+        assert replayer._active_replay.get() is None
+        with replay(path):
+            assert identify(1) == 1
+
+    asyncio.run(exercise())
+    assert live == [1, 2]
+
+
+def test_interleaved_sync_async_isolated_sessions(tmp_path: Path) -> None:
+    live = []
+    together = asyncio.Barrier(_WORKERS)
+
+    @trace
+    def sync_step(owner: int) -> int:
+        live.append(("sync", owner))
+        return owner
+
+    async def worker(owner: int) -> None:
+        path = tmp_path / f"mixed-{owner}.json"
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        @trace
+        async def async_step(index: int) -> int:
+            live.append(("async", index))
+            started.set()
+            await resume.wait()
+            return index * 2
+
+        with record(path):
+            first = asyncio.create_task(async_step(owner))
+            await started.wait()
+            await together.wait()
+            assert sync_step(owner) == owner
+            resume.set()
+            assert await first == owner * 2
+        assert [e.tool_name for e in load_json(path).events] == [
+            "async_step",
+            "sync_step",
+        ]
+        with replay(path):
+            assert await async_step(owner) == owner * 2
+            await together.wait()
+            assert sync_step(owner) == owner
+
+    async def exercise() -> None:
+        async with asyncio.timeout(10):
+            await asyncio.gather(*(worker(i) for i in range(_WORKERS)))
+
+    asyncio.run(exercise())
+    assert sorted(live) == [(k, i) for k in ("async", "sync") for i in range(_WORKERS)]
+
+
+def test_thread_contention_with_redacted_failures(tmp_path: Path) -> None:
+    path = tmp_path / "contended.json"
+    steps = 64
+    live = []
+
+    @trace
+    def work(index: int, password: str) -> int:
+        live.append(index)
+        if index % 7 == 0:
+            raise ValueError("denied Bearer private-token for user@example.org")
+        return index
+
+    def batch(owner: int) -> None:
+        for index in range(owner, steps * _WORKERS, _WORKERS):
+            if index % 7 == 0:
+                with pytest.raises(ValueError, match="denied") as exc:
+                    work(index, "private-password")
+                if replayer._active_replay.get() is not None:
+                    assert "private-token" not in str(exc.value)
+                    assert "user@example.org" not in str(exc.value)
+            else:
+                assert work(index, "private-password") == index
+
+    with record(path):
+        shared_workers(batch)
+    raw = path.read_text(encoding="utf-8")
+    assert all(
+        value not in raw
+        for value in ("private-token", "private-password", "user@example.org")
+    )
+    events = load_json(path).events
+    assert [e.id for e in events] == [str(i + 1) for i in range(steps * _WORKERS)]
+    assert sorted(e.args["index"] for e in events) == list(range(steps * _WORKERS))
+    with replay(path, mode="fuzzy"):
+        shared_workers(batch)
+    assert sorted(live) == list(range(steps * _WORKERS))
