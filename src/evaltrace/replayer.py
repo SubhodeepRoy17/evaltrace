@@ -102,7 +102,7 @@ _FAULT_TYPES = {
 }
 
 
-def _canonical(args: dict[str, JsonValue]) -> str:
+def _canonical(args: JsonValue) -> str:
     return json.dumps(args, sort_keys=True, allow_nan=False)
 
 
@@ -189,9 +189,12 @@ class _Replayer:
     def _consume(
         self, tool_name: str, filtered: dict[str, JsonValue], digest: str | None
     ) -> JsonValue:
-        actual = _canonical(filtered)
+        # Legacy recordings can contain plaintext PII. Only mask the incoming
+        # call for comparison with a sanitized recording, never the stored data.
+        actual = {_canonical(filtered), _canonical(self.safe.clean(filtered))}
+        names = (tool_name, self.safe.text(tool_name))
         for index, event in enumerate(self.remaining):
-            if event.tool_name == tool_name and _canonical(event.args) == actual:
+            if event.tool_name in names and _canonical(event.args) in actual:
                 try:
                     verify_fingerprint(
                         event.args_fingerprint, digest, self.key, self.safe

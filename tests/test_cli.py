@@ -837,6 +837,17 @@ def test_doctor_and_redact_preserve_numeric_data(baseline: str) -> None:
     event.args = {
         "timestamp": "1700000000",
         "created_ms": "1700000000123",
+        "us": "1700000000123456",
+        "ns": "1700000000123456789",
+        "iso_offset": "2026-03-02T10:30:05.123-0500",
+        "hash": "ab4155550199ac234567890123456789",
+        "sdk_version": "123.456.7890",
+        "versions": [
+            "version 123.456.7890",
+            "v415.555.0199",
+            "1.415.555.0199",
+            "v2.3.4-555-0199",
+        ],
         "id": "12345678901",
         "uuid": "12345678-1234-4321-8123-123456789012",
         "date": "2025-01-23",
@@ -870,6 +881,8 @@ def test_doctor_and_redact_preserve_numeric_data(baseline: str) -> None:
         "(415)555-0100",
         "+14155550100",
         "+1 (415) 555-0100",
+        "+91-98765-43210",
+        "555-0199",
     ],
 )
 def test_doctor_and_redact_keep_formatted_phone_and_secret_detection(
@@ -927,3 +940,34 @@ def test_diff_surfaces_and_optionally_gates_result_changes(
             assert len(data["result_diffs"]) == 2 and data["arg_diffs"] == []
         else:
             assert "Result diffs" in output
+
+
+def test_doctor_scans_json_inside_tracebacks_and_redacts_it(baseline: str) -> None:
+    cassette = load_json(baseline)
+    cassette.events[0].args = {"log": 'password=["thirdCanary", "fourthCanary"]'}
+    cassette.events[0].error = "failed: " + json.dumps(
+        {"data": [{"private_key": ["firstCanary", "secondCanary"]}]}
+    )
+    save_json(cassette, baseline)
+    check = runner.invoke(app, ["doctor", baseline, "--quiet"])
+    assert check.exit_code == 1 and "unredacted secret" in check.output
+    assert "Canary" not in check.output
+    assert runner.invoke(app, ["redact", baseline, "--in-place"]).exit_code == 0
+    assert "Canary" not in Path(baseline).read_text(encoding="utf-8")
+    check = runner.invoke(app, ["doctor", baseline, "--quiet"])
+    assert check.exit_code == 0 and not check.output
+
+
+@pytest.mark.parametrize("command", ["record", "replay"])
+def test_script_errors_do_not_print_traceback_secrets(
+    tmp_path: Path, command: str
+) -> None:
+    from evaltrace.schema import Cassette
+
+    script = tmp_path / "agent.py"
+    script.write_text("raise RuntimeError('Bearer privateCanary')", encoding="utf-8")
+    path = tmp_path / "empty.json"
+    save_json(Cassette(), path)
+    failed = runner.invoke(app, [command, str(path), str(script)])
+    assert failed.exit_code == 1 and "Agent script failed" in failed.output
+    assert "privateCanary" not in failed.output

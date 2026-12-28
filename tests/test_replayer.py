@@ -358,15 +358,23 @@ def test_mismatch_scrubs_both_calls_and_unconsumed_events(
         assert all(secret not in message for secret in secrets)
 
 
-def test_pii_masking_does_not_change_replay_matching(tmp_path: Path) -> None:
+def test_legacy_pii_masking_does_not_change_replay_matching(tmp_path: Path) -> None:
     path = tmp_path / "calls.json"
 
     @trace
     def fetch(contact: str) -> str:
         return contact
 
-    with record(path):
-        fetch("first@example.org")
+    # Pre-redaction recordings still compare and replay their exact stored data.
+    from evaltrace.schema import Cassette, ToolCallEvent, save_json
+
+    event = ToolCallEvent(
+        id="1",
+        tool_name="fetch",
+        args={"contact": "first@example.org"},
+        result="first@example.org",
+    )
+    save_json(Cassette(events=[event]), path)
     with replay(path):
         with pytest.raises(CassetteMismatchError) as caught:
             fetch("second@example.org")

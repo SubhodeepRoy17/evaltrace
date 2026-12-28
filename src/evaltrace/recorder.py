@@ -18,8 +18,8 @@ from .policy import Policy, project_policy
 from .privacy import (
     Redactor,
     _Patterns,
-    _scrub_text,
     fingerprint_key,
+    sanitize,
     snapshot_arguments,
     redact as redact,
 )
@@ -48,7 +48,7 @@ class _Recording:
             if self.pending:
                 events = self.cassette.events
                 events[:] = [event for event in events if event.id not in self.pending]
-        save_json(self.cassette, path)
+        save_json(sanitize(self.cassette, self.patterns), path)
 
 
 _active: ContextVar[_Recording | None] = ContextVar("evaltrace", default=None)
@@ -68,12 +68,13 @@ def record(
     omitted and later calls in inherited contexts run without recording.
     """
     patterns = (policy or project_policy()).patterns
+    safe = Redactor(patterns)
     info = CassetteMetadata.model_validate({} if metadata is None else metadata)
     cassette = Cassette(
         metadata=info.model_copy(
             update={
-                "model": _scrub_text(info.model, patterns),
-                "prompt_hash": _scrub_text(info.prompt_hash, patterns),
+                "model": safe.text(info.model),
+                "prompt_hash": safe.text(info.prompt_hash),
             }
         )
     )
@@ -84,8 +85,8 @@ def record(
     except BaseException as exc:
         try:
             session.finish(path)
-        except Exception as write_error:
-            exc.add_note(f"Could not save cassette: {write_error}")
+        except Exception:
+            exc.add_note("Could not save cassette.")
         raise
     else:
         session.finish(path)
@@ -156,17 +157,20 @@ def _capture(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Iterator[Callable[[Any], None]]:
+    safe = Redactor(session.patterns)
     info = _snapshot_metadata(metadata, args, kwargs, session.patterns)
     snapshot, digest = _snapshot_args(func, args, kwargs, session.patterns, session.key)
+    safe_name = safe.text(name)
+    safe_args = safe.clean(snapshot)
     # Copied contexts share the same list. Reserve the ID and position together,
     # then let each tool finish its own event without holding a lock across I/O.
     with session.lock:
         events = session.cassette.events
         event = ToolCallEvent(
             id=str(len(events) + 1),
-            tool_name=name,
+            tool_name=safe_name,
             metadata=info,
-            args=snapshot,
+            args=safe_args,
             args_fingerprint=digest,
         )
         if not session.closed:
@@ -184,9 +188,10 @@ def _capture(
     except BaseException as exc:
         event.latency_ms = (perf_counter_ns() - start) / 1_000_000
         try:
-            event.error = Redactor(session.patterns).text(
-                f"{type(exc).__name__}: {exc}"
-            )
+            message = str(exc)
+            if len(exc.args) == 1 and isinstance(exc.args[0], (dict, list)):
+                message = str(redact(exc.args[0], patterns=session.patterns))
+            event.error = safe.text(f"{type(exc).__name__}: {message}")
         except Exception:
             event.error = type(exc).__name__
         raise

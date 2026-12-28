@@ -220,3 +220,71 @@ def test_custom_redaction_across_record_and_replay(
         ]
         with pytest.raises(ValueError, match=r"\[REDACTED\] denied"):
             fail()
+
+
+def test_record_masks_nested_pii_and_embedded_credentials(tmp_path: Path) -> None:
+    from evaltrace.replayer import replay
+
+    path = tmp_path / "private.json"
+    log = json.dumps({"nested": [{"privateKey": ["key-canary", "second-canary"]}]})
+    data = [{"owner": "person@example.org", "log": log, "phone": "4155550100"}]
+
+    @trace(
+        name="fetch ghp_nameCanary", metadata={"tags": [{"id_token": "meta-canary"}]}
+    )
+    def fetch(payload: list) -> list:
+        return [payload, {"notes": ["+91-98765-43210", "555-0199"]}]
+
+    @trace
+    def fail() -> None:
+        raise RuntimeError(f"Traceback:\nAuthorization: Basic YWJjZA==\nerror: {log}")
+
+    with record(path, metadata={"model": "model@example.org"}) as cassette:
+        assert fetch(data)[0] is data
+        with pytest.raises(RuntimeError, match="key-canary"):
+            fail()
+        cassette.metadata.prompt_hash = "late@example.org"
+
+    stored = path.read_text(encoding="utf-8")
+    for raw in (
+        "canary",
+        "nameCanary",
+        "example.org",
+        "4155550100",
+        "98765",
+        "555-0199",
+        "YWJjZA",
+    ):
+        assert raw not in stored
+    event = load_json(path).events[0]
+    assert (
+        json.loads(event.args["payload"][0]["log"])["nested"][0]["privateKey"]
+        == "[REDACTED]"
+    )
+    assert event.result[1]["notes"] == ["[REDACTED]", "[REDACTED]"]
+    with replay(path):
+        assert fetch(data) == event.result
+        with pytest.raises(RuntimeError, match="REDACTED"):
+            fail()
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        'password="quoted [1] tailCanary"',
+        "Traceback: {'password': ['firstCanary', 'secondCanary']}",
+        "secret=-----BEGIN PRIVATE KEY-----\nkeyCanary\n-----END PRIVATE KEY-----",
+        'error: client_secret="escaped \\" tailCanary"',
+    ],
+)
+def test_traceback_fragments_are_masked_as_complete_values(
+    tmp_path: Path, message: str
+) -> None:
+    @trace
+    def fail(detail: str) -> None:
+        raise ValueError(detail)
+
+    path = tmp_path / "error.json"
+    with record(path), pytest.raises(ValueError, match="Canary"):
+        fail(message)
+    assert "Canary" not in path.read_text(encoding="utf-8")

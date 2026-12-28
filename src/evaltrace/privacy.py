@@ -24,16 +24,17 @@ from .schema import Cassette, ToolCallEvent
 
 _Patterns = tuple[re.Pattern[str], ...]
 _MASK = "[REDACTED]"
-_FIELD = r"(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|authorization|password|secret)"
+_FIELD = r"(?:api[_-]?key|(?:(?:access|refresh|auth|id)[_-]?)?token|authorization|password|(?:client[_-]?)?secret|private[_-]?key)"
 _private_key = re.compile(rf"(?:^|[_-]){_FIELD}$", re.I)
 _secret = re.compile(r"\bsk-[\w-]+|\bBearer\s+[\w.~+/=-]+", re.I)
-_assignment = re.compile(
-    rf"""(\b{_FIELD}["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}}]+)""", re.I
-)
+_ASSIGNMENT = rf"""\b{_FIELD}["']?\s*[:=]\s*"""
+_assignment = re.compile(_ASSIGNMENT, re.I)
 
 
 def _scrub_text(text: str, patterns: _Patterns) -> str:
-    text = _assignment.sub(r"\g<1>" + _MASK, _secret.sub(_MASK, text))
+    # Parse assignments before replacing text that could be part of quoted JSON.
+    if _assignment.search(text) or "-----BEGIN " in text or _secret.search(text):
+        return Redactor(patterns).text(text)
     for pattern in patterns:
         text = pattern.sub(_MASK, text)
     return text
@@ -106,15 +107,13 @@ def snapshot_arguments(
     arguments: Any, patterns: _Patterns, key: bytes | None
 ) -> tuple[JsonValue, str | None]:
     """Keep only the sanitized snapshot and one digest of path-bound masked values."""
-    if key is None:
-        return redact(arguments, patterns=patterns), None
     masked: list[str] = []
     try:
-        snapshot = _scrub(arguments, patterns, masked)
+        snapshot = _scrub(arguments, patterns, masked if key else None)
     except Exception:
         # Match the recorder's fallback for non-JSON objects and cycles.
-        return redact(arguments, patterns=patterns), None
-    if not masked:
+        return "[UNSERIALIZABLE]", None
+    if not key or not masked:
         return snapshot, None
     # JSON escapes embedded newlines; sorting makes dict insertion order irrelevant.
     data = "\n".join(sorted(masked)).encode()
@@ -126,22 +125,16 @@ def redact(value: Any, *, patterns: _Patterns | None = None) -> JsonValue:
     if patterns is None:
         patterns = project_policy().patterns
     try:
-        return _scrub(value, patterns)
+        return Redactor(patterns).clean(_scrub(value, patterns))
     except Exception:
         # Recursive objects and custom serializers must not break tool execution.
         return "[UNSERIALIZABLE]"
 
 
-_CREDENTIAL_FIELD = re.compile(
-    r"(?:^|[_-])(?:api[_-]?key|(?:access|refresh|auth|id)?[_-]?token|"
-    r"authorization|password|(?:client[_-]?)?secret|private[_-]?key)$",
-    re.I,
-)
 _CREDENTIAL = re.compile(
     r"\b(?:sk-[\w-]+|gh[pousr]_[\w]+|github_pat_[\w]+|AKIA[A-Z0-9]{16}|"
     r"eyJ[\w-]+\.[\w-]+\.[\w-]+|Bearer\s+[\w.~+/=-]+)|"
-    r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|"
-    r"""\b(?:api[_-]?key|(?:access|refresh|auth)?[_-]?token|password|secret)["']?\s*[:=]\s*["']?[\w.+/=-]+""",
+    r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----",
     re.I,
 )
 _PII = {
@@ -150,14 +143,66 @@ _PII = {
     # Bare digit strings also represent epochs and IDs. Require phone
     # formatting in free text, or an explicit country code for compact numbers.
     "phone": re.compile(
-        r"(?<!\w)(?:\+1 ?\d{10}|(?:\+?1[ .-]?)?"
-        r"(?:\(\d{3}\)[ .-]?\d{3}[ .-]?|\d{3}([ .-])\d{3}\1)\d{4})\b"
+        r"(?<![\w.+-])(?:\+91[ -]?\d{5}[ -]?\d{5}|\+1 ?\d{10}|"
+        r"(?:\+1[ .-]?|1[ -])?"
+        r"(?:\(\d{3}\)[ .-]?\d{3}[ .-]?|\d{3}([ .-])\d{3}\1)\d{4}|\d{3}-\d{4})(?!\w|[.-]\d)"
     ),
 }
 
 
 _PHONE_FIELD = re.compile(r"^phone(?:_?number)?$", re.I)
 _SCHEMA_VALUES = frozenset({"default", "examples", "example", "const", "enum"})
+
+
+# Consume complete quoted assignments before looking for embedded JSON.
+# Otherwise a bracket inside e.g. password="a[1]b" can expose the suffix.
+_TEXT_TOKEN = re.compile(
+    rf"({_ASSIGNMENT})"
+    r"""(\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
+    r"(?:Basic|Bearer)\s+[\w.~+/=-]+|[{\[]|[^\s,;&}]+)|[{\[]",
+    re.I,
+)
+_VERSION_FIELD = re.compile(r"(?:version|semver|release)$", re.I)
+_VERSION_LABEL = re.compile(r"\b(?:version|semver|release)\s*[:=]?\s*$", re.I)
+
+
+def _phone_mask(match: re.Match[str], field: str) -> str:
+    # Dotted North American numbers and three-part versions can be identical.
+    if "." in match[0] and (
+        _VERSION_FIELD.search(field)
+        or _VERSION_LABEL.search(match.string, 0, match.start())
+    ):
+        return match[0]
+    return _MASK
+
+
+_DECODER = json.JSONDecoder()
+
+
+def _text_parts(value: str) -> Iterator[tuple[str, JsonValue, bool]]:
+    """Split traceback/log text around embedded JSON without losing its context."""
+    start = position = 0
+    while match := _TEXT_TOKEN.search(value, position):
+        position = match.end()
+        assigned = match[1] is not None
+        if assigned and match[2] == _MASK:
+            continue
+        opening = match.start(2) if assigned else match.start()
+        payload = None
+        if value[opening] in "[{":
+            try:
+                payload, position = _DECODER.raw_decode(value, opening)
+            except ValueError:
+                if not assigned:
+                    continue
+                # Malformed containers and Python reprs have no reliable end.
+                position = len(value)
+        if start < opening:
+            yield value[start:opening], None, False
+        yield value[opening:position], payload, assigned
+        start = position
+    if start < len(value):
+        yield value[start:], None, False
 
 
 def scan(
@@ -167,6 +212,7 @@ def scan(
     *,
     tool_list: bool = False,
     properties: bool = False,
+    field_name: str = "",
 ) -> Iterator[tuple[str, str]]:
     """Use positions for arbitrary JSON keys so diagnostics never expose key text."""
     if isinstance(value, dict):
@@ -179,7 +225,7 @@ def scan(
             )
             yield from scan(key, patterns, f"{field} (key)")
             definition = properties and isinstance(item, dict)
-            if _CREDENTIAL_FIELD.search(key) and item not in (None, "", _MASK):
+            if _private_key.search(key) and item not in (None, "", _MASK):
                 if not definition or _SCHEMA_VALUES.intersection(item):
                     yield "secret", field
                     continue
@@ -194,20 +240,40 @@ def scan(
                 item,
                 patterns,
                 field,
+                field_name=key,
                 tool_list=tool_list or discovery,
                 properties=tool_list and key == "properties",
             )
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            yield from scan(item, patterns, f"{path}[{index}]", tool_list=tool_list)
+            yield from scan(
+                item,
+                patterns,
+                f"{path}[{index}]",
+                tool_list=tool_list,
+                field_name=field_name,
+            )
     elif isinstance(value, str):
-        if _CREDENTIAL.search(value) or any(
-            pattern.search(value) for pattern in patterns
-        ):
-            yield "secret", path
-        for kind, pattern in _PII.items():
-            if pattern.search(value):
-                yield kind, path
+        for text, payload, assigned in _text_parts(value):
+            if assigned:
+                yield "secret", path
+                continue
+            if payload is not None:
+                yield from scan(payload, patterns, f"{path} (JSON)")
+                continue
+            if _CREDENTIAL.search(text) or any(
+                pattern.search(text) for pattern in patterns
+            ):
+                yield "secret", path
+            for kind, pattern in _PII.items():
+                if kind == "phone":
+                    if any(
+                        _phone_mask(m, field_name) == _MASK
+                        for m in pattern.finditer(text)
+                    ):
+                        yield kind, path
+                elif pattern.search(text):
+                    yield kind, path
 
 
 _PEM = re.compile(
@@ -225,26 +291,25 @@ class Redactor:
         self.patterns = patterns
         self.reject_collisions = reject_collisions
 
-    def text(self, value: str) -> str:
-        # Proxy cassettes store JSON-RPC errors as strings. Decode before
-        # masking so escaped characters and sensitive parent keys survive.
-        if value.lstrip().startswith(("{", "[")):
-            try:
-                payload = json.loads(value)
-            except ValueError:
-                pass
-            else:
+    def text(self, value: str, *, field_name: str = "") -> str:
+        parts = []
+        for text, payload, assigned in _text_parts(_PEM.sub(_MASK, value)):
+            if assigned:
+                parts.append(_MASK)
+                continue
+            if payload is not None:
                 cleaned = self.clean(payload)
-                # Keep the original formatting when no fields changed. Running
-                # assignment regexes on JSON could strip quotes around a mask.
-                if cleaned == payload:
-                    return value
-                return json.dumps(cleaned, ensure_ascii=False)
-        value = _PEM.sub(_MASK, value)
-        value = _scrub_text(value, ())
-        for pattern in (_CREDENTIAL, *_PII.values(), *self.patterns):
-            value = pattern.sub(_MASK, value)
-        return value
+                parts.append(
+                    text
+                    if cleaned == payload
+                    else json.dumps(cleaned, ensure_ascii=False)
+                )
+                continue
+            text = _PII["phone"].sub(lambda m: _phone_mask(m, field_name), text)
+            for pattern in (_CREDENTIAL, _PII["email"], _PII["SSN"], *self.patterns):
+                text = pattern.sub(_MASK, text)
+            parts.append(text)
+        return "".join(parts)
 
     def failure(self, message: str) -> str:
         # Apply even anchored custom patterns to names embedded in failure text.
@@ -258,22 +323,26 @@ class Redactor:
 
     @staticmethod
     def sensitive(key: str) -> bool:
-        return bool(
-            _private_key.search(key)
-            or _CREDENTIAL_FIELD.search(key)
-            or _PII_FIELD.search(key)
-        )
+        return bool(_private_key.search(key) or _PII_FIELD.search(key))
 
     def discovery_result(self, method: str, value: JsonValue) -> JsonValue:
         return self.clean(value, tool_list=method == "tools/list")
 
     def clean(
-        self, value: JsonValue, *, tool_list: bool = False, properties: bool = False
+        self,
+        value: JsonValue,
+        *,
+        field_name: str = "",
+        tool_list: bool = False,
+        properties: bool = False,
     ) -> JsonValue:
         if isinstance(value, str):
-            return self.text(value)
+            return self.text(value, field_name=field_name)
         if isinstance(value, list):
-            return [self.clean(item, tool_list=tool_list) for item in value]
+            return [
+                self.clean(item, field_name=field_name, tool_list=tool_list)
+                for item in value
+            ]
         if isinstance(value, dict):
             result: dict[str, JsonValue] = {}
             for key, item in value.items():
@@ -296,6 +365,7 @@ class Redactor:
                         continue
                 result[safe] = self.clean(
                     item,
+                    field_name=key,
                     tool_list=tool_list,
                     properties=tool_list and key == "properties",
                 )

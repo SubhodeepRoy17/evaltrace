@@ -78,16 +78,22 @@ def init(
     directory: Path = typer.Argument(Path("."), help="Target project directory."),
 ) -> None:
     """Create a policy or scaffold a project without overwriting files."""
+    safe = Redactor(())
     try:
         created = initialize(directory, project=project)
     except FileExistsError as exc:
-        typer.echo(f"Already exists: {exc.filename}. Keeping existing file.", err=True)
+        typer.echo(
+            f"Already exists: {safe.text(str(exc.filename))}. Keeping existing file.",
+            err=True,
+        )
         raise typer.Exit(1) from exc
     except OSError as exc:
-        typer.echo(f"Cannot initialize {directory}: {exc}", err=True)
+        typer.echo(
+            f"Cannot initialize {safe.text(str(directory))}: {exc.strerror}", err=True
+        )
         raise typer.Exit(1) from exc
     for name in created:
-        typer.echo(f"Created {directory / name}")
+        typer.echo(f"Created {safe.text(str(directory / name))}")
     if not created:
         typer.echo("Project already initialized.")
 
@@ -107,6 +113,16 @@ def record_agent(
     except (OSError, ValueError, yaml.YAMLError) as exc:
         typer.echo("Cannot record. Check paths and input files.", err=True)
         raise typer.Exit(2) from exc
+    except (Exception, SystemExit) as exc:
+        _script_failure(exc)
+
+
+def _script_failure(exc: BaseException) -> None:
+    # Tracebacks can include the source line, local variables and credentials.
+    if isinstance(exc, SystemExit) and isinstance(exc.code, int):
+        raise exc
+    typer.echo("Agent script failed.", err=True)
+    raise typer.Exit(1) from None
 
 
 class ReplayMode(str, Enum):
@@ -152,6 +168,8 @@ def replay_agent(
     except (OSError, ValueError, yaml.YAMLError) as exc:
         typer.echo("Cannot replay. Check paths and input files.", err=True)
         raise typer.Exit(2) from exc
+    except (Exception, SystemExit) as exc:
+        _script_failure(exc)
 
 
 def _input_error(exc: Exception) -> str:
@@ -511,7 +529,10 @@ def import_log(input_path: Path, output: Path = typer.Option(..., "--output")) -
         cassette = import_jsonl(input_path)
         _replace_file(output, cassette.model_dump_json(indent=2) + "\n")
     except (OSError, JsonlError) as exc:
-        typer.echo(f"Cannot import log: {exc}", err=True)
+        typer.echo(
+            f"Cannot import log: {_input_error(exc) if isinstance(exc, OSError) else exc}",
+            err=True,
+        )
         raise typer.Exit(2) from exc
 
 

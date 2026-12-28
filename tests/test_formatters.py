@@ -184,3 +184,43 @@ def test_cli_reports_all_policy_failures_and_masks_values(
     else:
         assert "Reordered calls" in text and "Result diffs" in text
         assert ("#1 → #2" if fmt == "html" else "#1 -> #2") in text
+
+
+def test_all_reports_mask_embedded_json_and_added_event_metadata(baseline: str) -> None:
+    import json
+    from evaltrace.formatters import (
+        format_terminal,
+        format_github_markdown,
+        format_json,
+    )
+
+    old = load_json(baseline)
+    new = old.model_copy(deep=True)
+    for event, suffix in [(old.events[0], "old"), (new.events[0], "new")]:
+        message = "Traceback:\nError: " + json.dumps(
+            {"nested": [{"password": ["opaqueCanary" + suffix, "tailCanary"]}]}
+        )
+        event.args = {"logs": [[message]]}
+        event.result = {"items": [{"detail": message, "call": "555-0199"}]}
+    new.events.append(
+        new.events[0].model_copy(
+            update={
+                "tool_name": "added",
+                "metadata": {
+                    "layers": [
+                        {"clientSecret": "metaCanary", "contact": "+91-98765-43210"}
+                    ]
+                },
+                "args_fingerprint": "a" * 64,
+                "error": "Authorization: Basic YWJjZA==",
+            }
+        )
+    )
+    report = diff_cassettes(old, new)
+    assert report.arg_diffs and report.result_diffs
+    assert "opaqueCanary" in old.events[0].args["logs"][0][0]
+    for render in (format_terminal, format_github_markdown, format_html, format_json):
+        output = render(report)
+        assert "[REDACTED]" in output
+        for secret in ("Canary", "555-0199", "98765-43210", "a" * 64, "YWJjZA"):
+            assert secret not in output

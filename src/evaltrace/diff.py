@@ -75,6 +75,7 @@ class DiffReport(Report):
                 key.replace("~1", "/").replace("~0", "~")
                 for key in diff.path.split("/")[1:]
             ]
+            field_name = parts[-1] if parts else ""
             hidden = any(safe.sensitive(key) for key in parts)
             path = "".join(
                 "/" + safe.text(key).replace("~", "~0").replace("/", "~1")
@@ -86,18 +87,21 @@ class DiffReport(Report):
                     "path": path,
                     "before": _MASK
                     if hidden and diff.before is not None
-                    else safe.clean(diff.before),
+                    else safe.clean(diff.before, field_name=field_name),
                     "after": _MASK
                     if hidden and diff.after is not None
-                    else safe.clean(diff.after),
+                    else safe.clean(diff.after, field_name=field_name),
                 }
             )
+
+        def public_event(event: ToolCallEvent) -> ToolCallEvent:
+            return safe.event(event).model_copy(update={"args_fingerprint": None})
 
         return {
             "summary": safe.text(self.summary),
             "failures": [safe.failure(item) for item in self.failures],
-            "added_calls": [safe.event(e) for e in self.added_calls],
-            "removed_calls": [safe.event(e) for e in self.removed_calls],
+            "added_calls": [public_event(e) for e in self.added_calls],
+            "removed_calls": [public_event(e) for e in self.removed_calls],
             "arg_diffs": [change(d) for d in self.arg_diffs],
             "result_diffs": [change(d) for d in self.result_diffs],
             "loops_detected": [
@@ -111,7 +115,16 @@ class DiffReport(Report):
             ],
             **{
                 field: [
-                    call.model_copy(update={"tool_name": safe.text(call.tool_name)})
+                    call.model_copy(
+                        update={
+                            "tool_name": safe.text(call.tool_name),
+                            **(
+                                {"labels": safe.clean(call.labels)}
+                                if isinstance(call, TimelineCall)
+                                else {}
+                            ),
+                        }
+                    )
                     for call in getattr(self, field)
                 ]
                 for field in (
