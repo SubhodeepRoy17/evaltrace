@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.2
+
+- Harden HMAC verification in strict and fuzzy replay across sync, async, and MCP calls. Reject invalid keys and changed credentials without consuming the matched event.
+- Preserve call order under contention, reset sessions on cancellation, and omit unfinished calls when recording closes.
+- Improve MCP protocol negotiation and error handling for malformed JSON-RPC, disconnects, timeouts, and exhausted replay across stdio, Streamable HTTP, and legacy SSE.
+- Mask nested secrets and personal data in recordings, tracebacks, and reports. Recognize more formatted phone numbers while preserving timestamps, numeric IDs, and version strings.
+- Reuse canonical arguments and repeated redactions during large comparisons. Add loading, diff, doctor, and replay tests for v1.0.0, v1.2.0, and v1.3.0 cassettes.
+
 ## v1.3.1
 
 - Fix a credential verification bypass in sync and async Python replay and the MCP proxy. Strict and fuzzy replay now reject fingerprinted calls when the key is missing, blank, or incorrect, or the credential has changed. Legacy events without fingerprints still replay without a key.
