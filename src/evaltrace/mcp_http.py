@@ -1,11 +1,12 @@
 """Request-driven MCP Streamable HTTP and legacy HTTP+SSE transport."""
 
-import json
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
 from typing import Any
 from urllib.parse import urljoin, urlsplit
+
+from ._mcp_rpc import decode, negotiated_version
 
 
 def _events(response: HTTPResponse) -> Iterator[tuple[str, str]]:
@@ -94,6 +95,9 @@ class HTTPTransport:
     ) -> Iterator[dict[str, Any]]:
         """Forward progress messages and stop as soon as the matching reply arrives."""
         initialize = request.get("method") == "initialize"
+        if initialize:
+            self.headers.pop("MCP-Protocol-Version", None)
+            self.headers.pop("Mcp-Session-Id", None)
         with _request(self.url, self.headers, line) as response:
             if (
                 initialize
@@ -104,8 +108,6 @@ class HTTPTransport:
                 self._open_legacy()
                 yield from self.exchange(request, line)
                 return
-            if initialize and (session := response.getheader("Mcp-Session-Id")):
-                self.headers["Mcp-Session-Id"] = session
             if "id" not in request or "method" not in request:
                 if response.status >= 400:
                     raise HTTPException("MCP message rejected")
@@ -120,20 +122,20 @@ class HTTPTransport:
             for kind, data in events:
                 if kind != "message" or not data.strip():
                     continue
-                message = json.loads(data)
-                if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-                    raise HTTPException("Invalid JSON-RPC response")
+                message = decode(data)
                 if "method" in message:
                     yield message
                     continue
-                if message.get("id") != request["id"] or not (
-                    "result" in message or "error" in message
-                ):
+                if message["id"] != request["id"]:
                     raise HTTPException("Unexpected JSON-RPC response")
-                if initialize and isinstance(message.get("result"), dict):
-                    version = message["result"].get("protocolVersion")
-                    if isinstance(version, str):
+                if initialize and "result" in message:
+                    version = negotiated_version(
+                        message, "protocolVersion" in request.get("params", {})
+                    )
+                    if version:
                         self.headers["MCP-Protocol-Version"] = version
+                    if session := response.getheader("Mcp-Session-Id"):
+                        self.headers["Mcp-Session-Id"] = session
                 yield message
                 return
             raise HTTPException("Missing MCP response")

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from collections import deque
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from http.client import HTTPException
 from pathlib import Path
 from queue import Queue
@@ -18,6 +18,7 @@ from typing import Any, BinaryIO, get_args
 import yaml
 
 from . import replayer
+from ._mcp_rpc import InvalidMessage, decode, negotiated_version
 from .mcp_http import HTTPTransport
 from .policy import project_policy
 from .privacy import Redactor, fingerprint_key, snapshot_arguments
@@ -29,14 +30,6 @@ from .schema import (
     load_json,
     save_json,
 )
-
-
-def _message(line: bytes) -> dict[str, Any]:
-    try:
-        value = json.loads(line)
-    except ValueError:
-        return {}
-    return value if isinstance(value, dict) else {}
 
 
 def _write(stream: BinaryIO, line: bytes) -> None:
@@ -126,13 +119,16 @@ class _Session:
             if not offline:
                 return None
             reply = self.discovery(method, params)
+            if method == "initialize":
+                try:
+                    negotiated_version(reply, "protocolVersion" in params)
+                except InvalidMessage:
+                    reply = _error("Invalid recorded MCP initialization response")
         else:
             reply = self._tool_request(rpc_id, params)
             if reply is None:
                 return None
-        if "error" in reply:
-            reply["error"] = self.safe.clean(reply["error"])
-        return json.dumps({"jsonrpc": "2.0", "id": rpc_id, **reply}).encode() + b"\n"
+        return self.response({"jsonrpc": "2.0", "id": rpc_id, **reply})
 
     def _tool_request(
         self, rpc_id: int | str, params: dict[str, Any]
@@ -166,7 +162,7 @@ class _Session:
         self, name: str, args: dict[str, Any], digest: str | None
     ) -> dict[str, Any]:
         if not self.remaining:
-            return _error("Cassette mismatch: no recorded call left")
+            return _error("Cassette mismatch: replay exhausted, no recorded call left")
         event = self.remaining[0]
         # Compare JSON rather than Python values so true and 1 remain distinct.
         # Older proxy recordings can still contain unmasked PII.
@@ -199,16 +195,44 @@ class _Session:
             return {"error": error}
         return _error(event.error)
 
-    def response(self, line: bytes) -> bytes:
-        message = _message(line)
+    def response(self, message: dict[str, Any], raw: bytes | None = None) -> bytes:
         if self.pending or self.discovery_pending:
             self._capture(message)
         if "error" in message:
-            error = self.safe.clean(message["error"])
-            if error != message["error"]:
-                message["error"] = error
-                return json.dumps(message).encode() + b"\n"
-        return line
+            # Only return the error envelope. Never echo extra server fields
+            # or unparsed bytes alongside a sanitized error.
+            message = {
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": self.safe.clean(message["error"]),
+            }
+            raw = None
+        return raw or json.dumps(message, allow_nan=False).encode() + b"\n"
+
+    def failure(self, rpc_id: int | str | None, reason: str) -> bytes:
+        return self.response({"jsonrpc": "2.0", "id": rpc_id, **_error(reason)})
+
+    def forward(self, line: bytes, *, offline: bool = False) -> dict[str, Any] | None:
+        """Answer malformed or replayed calls locally before any upstream I/O."""
+        if not line.strip():
+            return None
+        try:
+            request = decode(line)
+        except InvalidMessage:
+            error = _error("Invalid Request", -32600)
+        except (ValueError, RecursionError):
+            error = _error("Parse error", -32700)
+        else:
+            reply = self.request(request, offline=offline)
+            if reply is None:
+                return request
+            if reply:
+                _write(sys.stdout.buffer, reply)
+            return None
+        _write(
+            sys.stdout.buffer, self.response({"jsonrpc": "2.0", "id": None, **error})
+        )
+        return None
 
     def _capture(self, message: dict[str, Any]) -> None:
         rpc_id = message.get("id")
@@ -247,6 +271,8 @@ def _pump(process: subprocess.Popen[bytes], session: _Session) -> None:
             with stream:
                 for line in stream:
                     lines.put((from_server, line))
+        except OSError:
+            pass  # Treat a closed pipe like EOF.
         finally:
             lines.put((from_server, b""))
 
@@ -255,51 +281,77 @@ def _pump(process: subprocess.Popen[bytes], session: _Session) -> None:
     client = os.fdopen(os.dup(sys.stdin.fileno()), "rb")
     Thread(target=read, args=(client, False), daemon=True).start()
     Thread(target=read, args=(process.stdout, True), daemon=True).start()
+    # Track passthrough requests too, without retaining their arguments.
+    outstanding: dict[int | str, tuple[str, bool]] = {}
+
+    def fail_pending(reason: str) -> None:
+        for rpc_id in outstanding:
+            _write(sys.stdout.buffer, session.failure(rpc_id, reason))
+        outstanding.clear()
+
     while True:
         from_server, line = lines.get()
         if from_server:
             if not line:
+                fail_pending("MCP server disconnected")
                 return
-            _write(sys.stdout.buffer, session.response(line))
+            try:
+                message = decode(line)
+            except (ValueError, RecursionError):
+                # Unparseable server output has no trustworthy correlation ID.
+                fail_pending("Invalid MCP server response")
+                continue
+            if "method" not in message:
+                rpc_id = message["id"]
+                pending = outstanding.pop(rpc_id, None)
+                if pending is None:
+                    continue  # Unsolicited or stale response.
+                method, offered_version = pending
+                if method == "initialize":
+                    try:
+                        negotiated_version(message, required=offered_version)
+                    except InvalidMessage:
+                        _write(
+                            sys.stdout.buffer,
+                            session.failure(
+                                rpc_id, "Invalid MCP initialization response"
+                            ),
+                        )
+                        continue
+            _write(sys.stdout.buffer, session.response(message, line))
         elif not line:
-            process.stdin.close()  # Keep draining responses after client EOF.
-        elif (reply := session.request(_message(line))) is not None:
-            _write(sys.stdout.buffer, reply)
-        else:
-            _write(process.stdin, line)
+            with suppress(OSError):
+                process.stdin.close()  # Keep draining responses after client EOF.
+        elif (request := session.forward(line)) is not None:
+            if "id" in request and "method" in request:
+                outstanding[request["id"]] = (
+                    request["method"],
+                    "protocolVersion" in request.get("params", {}),
+                )
+            try:
+                _write(process.stdin, line)
+            except (OSError, ValueError):
+                fail_pending("MCP server disconnected")
+                return
 
 
 def _client_pump(transport: HTTPTransport | None, session: _Session) -> None:
     for line in sys.stdin.buffer:
-        if not line.strip():
-            continue
-        request = _message(line)
-        if not request or ("id" in request and type(request["id"]) not in (str, int)):
-            _write(
-                sys.stdout.buffer,
-                b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON-RPC message"}}\n',
-            )
-            continue
-        if (reply := session.request(request, offline=transport is None)) is not None:
-            _write(sys.stdout.buffer, reply)
-            continue
-        if transport is None:
-            # JSON-RPC notifications, including notifications/initialized, are silent.
+        request = session.forward(line, offline=transport is None)
+        if request is None or transport is None:
             continue
         try:
             for message in transport.exchange(request, line):
-                response = json.dumps(message, allow_nan=False).encode() + b"\n"
-                _write(sys.stdout.buffer, session.response(response))
-        except (OSError, HTTPException, ValueError):
+                _write(sys.stdout.buffer, session.response(message))
+        except (OSError, HTTPException, ValueError, RecursionError) as exc:
             # Keep server bodies, credentials and query strings out of diagnostics.
             if "id" in request and "method" in request:
-                error = {
-                    "jsonrpc": "2.0",
-                    "id": request["id"],
-                    **_error("MCP HTTP request failed"),
-                }
-                response = json.dumps(error).encode() + b"\n"
-                _write(sys.stdout.buffer, session.response(response))
+                reason = (
+                    "MCP HTTP request timed out"
+                    if isinstance(exc, TimeoutError)
+                    else "MCP HTTP request failed"
+                )
+                _write(sys.stdout.buffer, session.failure(request["id"], reason))
             else:
                 print("MCP HTTP notification or response failed", file=sys.stderr)
 
@@ -345,12 +397,13 @@ def run_proxy(
         try:
             _pump(process, session)
         finally:
-            if not process.stdin.closed:
+            with suppress(OSError):
                 process.stdin.close()
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
+                process.wait()
     return process.returncode
 
 
