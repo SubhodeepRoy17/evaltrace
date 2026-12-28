@@ -386,11 +386,13 @@ def test_live_http_errors_scrub_nested_data(
     assert "rawToken" not in json.dumps(reply)
 
 
-@pytest.mark.parametrize("transport", ["stdio", "http", "offline"])
+@pytest.mark.parametrize("transport", ["stdio", "http", "sse", "offline"])
 def test_mcp_fingerprint_verification(
     remote, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: str
 ) -> None:
     url, requests = remote
+    if transport == "sse":
+        url += "/stream"
     path = tmp_path / "secure.json"
     env = "EVALTRACE_FINGERPRINT_KEY"
     key = "fake-hmac-key"
@@ -402,14 +404,20 @@ def test_mcp_fingerprint_verification(
             replies = proxy(log, _SETUP + data, "--replay-path", path)
             assert log.read_bytes() == _SETUP
             return [row for row in replies if row.get("id") not in (None, 0, "list")]
-        if transport == "http":
+        if transport in ("http", "sse"):
             return http_proxy(url, data, "--replay", str(path))
         result = CliRunner().invoke(app, ["proxy", "--replay", str(path)], input=data)
         assert result.exit_code == 0, result.output
         return [json.loads(line) for line in result.stdout.splitlines()]
 
     def capture() -> None:
-        http_proxy(url, _SETUP + call(1, "apply", **credentials), "--record", str(path))
+        recorded = http_proxy(
+            url, _SETUP + call(1, "apply", **credentials), "--record", str(path)
+        )
+        if transport == "sse":
+            assert any(
+                row.get("method") == "notifications/progress" for row in recorded
+            )
         assert requests[-1][2]["method"] == "tools/call"
         requests.clear()
 
@@ -433,7 +441,7 @@ def test_mcp_fingerprint_verification(
     del notification["id"]
     silent = json.dumps(notification).encode() + b"\n"
 
-    for supplied in (None, "", "   ", "wrong-test-key"):
+    for supplied in (None, "", "   ", "\t\u2003", "wrong-test-key"):
         if supplied is None:
             monkeypatch.delenv(env)
         else:
@@ -454,16 +462,22 @@ def test_mcp_fingerprint_verification(
     changed = call(3, "apply", **{**credentials, "password": "other-pass"})
     changed_api = call(4, "apply", **{**credentials, "api_key": "other-api-value"})
     replies = playback(
-        silent + changed + changed_api + call(5, "apply", value=key) + original
+        silent
+        + changed
+        + changed_api
+        + call(5, "apply", value=key)
+        + original
+        + call(6, key + digest)
     )
     assert not requests
-    assert [row["id"] for row in replies] == [3, 4, 5, 2]
+    assert [row["id"] for row in replies] == [3, 4, 5, 2, 6]
     for reply in replies[:3]:
         assert "result" not in reply and reply["error"]["code"] == -32000
     for reply in replies[:2]:
         assert "fingerprint mismatch" in reply["error"]["message"]
     assert all(secret not in json.dumps(replies) for secret in secrets)
-    assert replies[-1]["result"] == event.result
+    assert replies[3]["result"] == event.result
+    assert replies[4]["error"]["code"] == -32000
 
     # Unkeyed recordings keep sanitized matching, even for a changed password.
     monkeypatch.delenv(env)
@@ -665,3 +679,43 @@ def test_redact_imported_mcp_schema_keeps_property_types(tmp_path: Path) -> None
         "contact": {"type": "string", "description": "[REDACTED]"},
     }
     assert runner.invoke(app, ["doctor", str(path), "--quiet"]).exit_code == 0
+
+
+def test_python_and_mcp_share_fingerprint_verifier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote
+) -> None:
+    import asyncio
+    from unittest.mock import patch
+
+    from evaltrace import record, replay, replayer, trace
+
+    monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", "integration-test-key")
+    path = tmp_path / "shared.json"
+    url, requests = remote
+
+    @trace
+    def lookup(password: str) -> int:
+        return 42
+
+    @trace(name="lookup")
+    async def async_lookup(password: str) -> int:
+        pytest.fail("unexpected live call")
+
+    with record(path) as cassette:
+        lookup("test-password")
+    digest = cassette.events[0].args_fingerprint
+    assert digest
+
+    with patch.object(
+        replayer, "verify_fingerprint", wraps=replayer.verify_fingerprint
+    ) as verify:
+        with replay(path):
+            assert lookup("test-password") == 42
+        with replay(path, mode="fuzzy"):
+            assert asyncio.run(async_lookup("test-password")) == 42
+        data = call(1, "lookup", password="test-password")
+        (reply,) = http_proxy(url, data, "--replay", str(path))
+        assert reply["result"] == 42 and not requests
+        assert [entry.args[:2] for entry in verify.call_args_list] == [
+            (digest, digest)
+        ] * 3

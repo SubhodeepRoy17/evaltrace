@@ -615,3 +615,108 @@ def test_fingerprint_of_wrapped_password(
         with pytest.raises(CassetteMismatchError, match="fingerprint"):
             authenticate(SecretStr("different-value"))
         assert authenticate(SecretStr("private-value"))
+
+
+@pytest.mark.parametrize(
+    "key", [None, "", "   ", "\t\u2003", "invalid-key", "valid-key", " valid-key "]
+)
+def test_fuzzy_reordered_fingerprints_and_legacy_event(
+    key: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evaltrace.policy import Policy
+
+    env = "EVALTRACE_FINGERPRINT_KEY"
+    original = " valid-key "
+    path = tmp_path / "reordered.json"
+    policy = Policy(ignore_fields=["args.context.nonce"])
+    live = []
+
+    @trace
+    def lookup(city: str, context: dict[str, str]) -> str:
+        live.append(city)
+        return city.upper()
+
+    def context(token: str, stamp: str) -> dict[str, str]:
+        return {"token": token, "nonce": stamp, "timestamp": stamp}
+
+    monkeypatch.setenv(env, original)
+    with record(path, policy=policy) as cassette:
+        lookup("public", {})
+        lookup("first", context("credential-a", "old"))
+        lookup("second", context("credential-b", "old"))
+    live.clear()
+    public, first, second = cassette.events
+    assert public.args_fingerprint is None
+    assert first.args_fingerprint and second.args_fingerprint
+    if key is None:
+        monkeypatch.delenv(env)
+    else:
+        monkeypatch.setenv(env, key)
+
+    with replay(path, mode="fuzzy", policy=policy):
+        if key == original:
+            with pytest.raises(CassetteMismatchError, match="fingerprint mismatch"):
+                lookup("second", context("credential-a", "new"))
+            assert lookup("second", context("credential-b", "new")) == "SECOND"
+            assert lookup("first", context("credential-a", "new")) == "FIRST"
+        else:
+            reason = (
+                "fingerprint mismatch"
+                if key and key.strip()
+                else "fingerprint key is required"
+            )
+            for city, token in (("second", "credential-b"), ("first", "credential-a")):
+                with pytest.raises(CassetteMismatchError, match=reason) as caught:
+                    lookup(city, context(token, "new"))
+                assert all(
+                    value not in str(caught.value)
+                    for value in (
+                        original,
+                        "invalid-key",
+                        token,
+                        first.args_fingerprint,
+                        second.args_fingerprint,
+                    )
+                )
+        assert lookup("public", {}) == "PUBLIC"
+    assert live == []
+
+
+@pytest.mark.parametrize("mode", ["strict", "fuzzy"])
+def test_fingerprint_diagnostics_omit_untrusted_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from evaltrace.schema import save_json
+
+    key = "opaque-recording-key"
+    monkeypatch.setenv("EVALTRACE_FINGERPRINT_KEY", key)
+    path = tmp_path / "mixed.json"
+
+    @trace
+    def read(value: str, password: str = "") -> str:
+        return "saved"
+
+    with record(path) as cassette:
+        read("public")
+        read("protected", "private-value")
+    legacy, protected = cassette.events
+    digest = protected.args_fingerprint
+    assert digest and legacy.args_fingerprint is None
+    # Imported or unexpected calls can contain secrets under innocuous names.
+    legacy.args["value"] = digest
+    save_json(cassette, path)
+    with replay(path, mode):
+        with pytest.raises(CassetteMismatchError) as mismatch:
+            read(key)
+        read(digest)
+        read("protected", "private-value")
+        with pytest.raises(CassetteMismatchError, match="end of cassette") as extra:
+            read(key + digest)
+    monkeypatch.delenv("EVALTRACE_FINGERPRINT_KEY")
+    with pytest.raises(CassetteMismatchError, match="end of replay") as unfinished:
+        with replay(path, mode):
+            pass
+    for failure in (mismatch, extra, unfinished):
+        assert all(
+            value not in str(failure.value) for value in (key, digest, "private-value")
+        )

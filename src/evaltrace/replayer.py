@@ -48,6 +48,15 @@ class CassetteMismatchError(Exception):
     """A call differs from the cassette, is missing, or is unexpected."""
 
 
+def _hide_call_details(cassette: Cassette | None, key: bytes | None) -> bool:
+    # Decide once, before consuming any events. Unexpected calls or imported
+    # legacy rows can repeat key material under names the redactor cannot infer.
+    return key is not None or (
+        cassette is not None
+        and any(event.args_fingerprint is not None for event in cassette.events)
+    )
+
+
 def verify_fingerprint(
     expected: str | None, actual: str | None, key: bytes | None, safe: Redactor
 ) -> None:
@@ -132,6 +141,7 @@ class _Replayer:
         self.calls: Counter[str] = Counter()
         self.random = Random(seed)
         self.key = fingerprint_key()
+        self.hide_details = _hide_call_details(cassette, self.key)
         self.patterns = policy.patterns
         self.safe = Redactor(self.patterns)
         self.paths = policy.ignore_fields if fuzzy else []
@@ -196,17 +206,19 @@ class _Replayer:
                 break
 
         self.mismatched = True
+        if self.hide_details:
+            message = (
+                "Tool or argument mismatch during replay."
+                if self.remaining
+                else "Unexpected tool call after end of cassette."
+            )
+            raise CassetteMismatchError(self.safe.text(message))
         expected = "<end of cassette>"
         if self.remaining:
             candidate = self.remaining[0]
             if self.fuzzy:
                 candidate = next(
                     (e for e in self.remaining if e.tool_name == tool_name), candidate
-                )
-            if candidate.args_fingerprint:
-                # Replay may lack the recording policy that identified the secret.
-                raise CassetteMismatchError(
-                    self.safe.text("Tool or argument mismatch for a fingerprinted call.")
                 )
             expected = _describe(candidate.tool_name, candidate.args, self.safe)
         raise CassetteMismatchError(
@@ -231,10 +243,12 @@ def replay(
 ) -> Iterator[None]:
     """Replay all calls once. Fuzzy mode ignores volatile keys at any depth.
 
-    Both modes require the original EVALTRACE_FINGERPRINT_KEY for fingerprinted
-    events. Fuzzy filtering selects the first matching event in recording order.
-    Verification covers masked values before filtering, including ignored fields.
+    Both modes require the original EVALTRACE_FINGERPRINT_KEY for each
+    fingerprinted event. Fuzzy replay allows reordering and changes to ignored
+    non-secret fields. It selects the first remaining match in recording order
+    and verifies the digest of masked values computed before filtering.
     A failed check leaves that event pending and never tries another candidate.
+    Events without fingerprints retain sanitized matching in both modes.
 
     Explicit fault rules replace the policy rules. Pass [] to turn faults off.
     The first triggered rule overrides the recorded outcome after matching.
@@ -262,6 +276,12 @@ def replay(
         with player.lock:
             # Avoid reporting a second failure if the caller handled a mismatch.
             if player.remaining and not player.mismatched:
+                if player.hide_details:
+                    raise CassetteMismatchError(
+                        player.safe.text(
+                            "Expected another tool call before end of replay."
+                        )
+                    )
                 event = player.remaining[0]
                 raise CassetteMismatchError(
                     f"Expected {_describe(event.tool_name, event.args, player.safe)}\nActual <end of replay>"

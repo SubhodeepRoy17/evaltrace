@@ -17,10 +17,10 @@ from typing import Any, BinaryIO, get_args
 
 import yaml
 
+from . import replayer
 from .mcp_http import HTTPTransport
 from .policy import project_policy
 from .privacy import Redactor, fingerprint_key, snapshot_arguments
-from .replayer import CassetteMismatchError, verify_fingerprint
 from .schema import (
     Cassette,
     MCPInteraction,
@@ -64,6 +64,7 @@ class _Session:
         self.pending: dict[str | int, tuple[ToolCallEvent, int]] = {}
         self.discovery_pending: dict[str | int, MCPInteraction] = {}
         cassette = load_json(replay_path) if replay_path is not None else None
+        self.hide_details = replayer._hide_call_details(cassette, self.key)
         self.remaining = deque(cassette.events) if cassette is not None else None
         self.interactions = cassette.mcp_interactions if cassette is not None else []
 
@@ -165,9 +166,7 @@ class _Session:
         self, name: str, args: dict[str, Any], digest: str | None
     ) -> dict[str, Any]:
         if not self.remaining:
-            return _error(
-                f"Cassette mismatch: no recorded call left for {self.safe.text(name)}"
-            )
+            return _error("Cassette mismatch: no recorded call left")
         event = self.remaining[0]
         # Compare JSON rather than Python values so true and 1 remain distinct.
         # Older proxy recordings can still contain unmasked PII.
@@ -176,15 +175,17 @@ class _Session:
             expected != json.dumps(args, sort_keys=True)
             and expected != json.dumps(self.safe.clean(args), sort_keys=True)
         ):
-            if event.args_fingerprint:
-                return _error("Cassette mismatch: expected a fingerprinted tool call")
+            if self.hide_details:
+                return _error("Cassette mismatch: unexpected tool or arguments")
             return _error(
                 f"Cassette mismatch: expected {self.safe.text(event.tool_name)} {self.safe.clean(event.args)}, "
                 f"got {self.safe.text(name)} {self.safe.clean(args)}"
             )
         try:
-            verify_fingerprint(event.args_fingerprint, digest, self.key, self.safe)
-        except CassetteMismatchError as exc:
+            replayer.verify_fingerprint(
+                event.args_fingerprint, digest, self.key, self.safe
+            )
+        except replayer.CassetteMismatchError as exc:
             return _error(f"Cassette mismatch: {exc}")
         self.remaining.popleft()
         if event.error is None:
