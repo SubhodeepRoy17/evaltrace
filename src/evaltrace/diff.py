@@ -3,6 +3,7 @@
 import json
 from collections import Counter, defaultdict, deque
 from decimal import Decimal
+from functools import lru_cache
 from typing import Any, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -69,6 +70,10 @@ class DiffReport(Report):
     candidate_timeline: list[TimelineCall] = Field(default_factory=list)
 
     def _display_fields(self, safe: Redactor) -> dict[str, Any]:
+        # Bound reuse to this display pass and its policy. Never cache mutable
+        # payloads or share raw names and values between reports.
+        text = lru_cache(maxsize=256)(safe.text)
+
         def change(diff: JsonDiff) -> JsonDiff:
             # A JSON Pointer may identify a leaf below a sensitive parent.
             parts = [
@@ -78,19 +83,22 @@ class DiffReport(Report):
             field_name = parts[-1] if parts else ""
             hidden = any(safe.sensitive(key) for key in parts)
             path = "".join(
-                "/" + safe.text(key).replace("~", "~0").replace("/", "~1")
-                for key in parts
+                "/" + text(key).replace("~", "~0").replace("/", "~1") for key in parts
             )
+
+            def display(value: JsonValue) -> JsonValue:
+                if hidden and value is not None:
+                    return _MASK
+                if isinstance(value, str):
+                    return text(value, field_name=field_name)
+                return safe.clean(value, field_name=field_name)
+
             return diff.model_copy(
                 update={
-                    "tool_name": safe.text(diff.tool_name),
+                    "tool_name": text(diff.tool_name),
                     "path": path,
-                    "before": _MASK
-                    if hidden and diff.before is not None
-                    else safe.clean(diff.before, field_name=field_name),
-                    "after": _MASK
-                    if hidden and diff.after is not None
-                    else safe.clean(diff.after, field_name=field_name),
+                    "before": display(diff.before),
+                    "after": display(diff.after),
                 }
             )
 
@@ -98,7 +106,7 @@ class DiffReport(Report):
             return safe.event(event).model_copy(update={"args_fingerprint": None})
 
         return {
-            "summary": safe.text(self.summary),
+            "summary": text(self.summary),
             "failures": [safe.failure(item) for item in self.failures],
             "added_calls": [public_event(e) for e in self.added_calls],
             "removed_calls": [public_event(e) for e in self.removed_calls],
@@ -107,7 +115,7 @@ class DiffReport(Report):
             "loops_detected": [
                 loop.model_copy(
                     update={
-                        "tool_name": safe.text(loop.tool_name),
+                        "tool_name": text(loop.tool_name),
                         "args": safe.clean(loop.args),
                     }
                 )
@@ -117,9 +125,9 @@ class DiffReport(Report):
                 field: [
                     call.model_copy(
                         update={
-                            "tool_name": safe.text(call.tool_name),
+                            "tool_name": text(call.tool_name),
                             **(
-                                {"labels": safe.clean(call.labels)}
+                                {"labels": [text(label) for label in call.labels]}
                                 if isinstance(call, TimelineCall)
                                 else {}
                             ),
@@ -140,23 +148,32 @@ def _canonical(args: dict[str, JsonValue]) -> str:
     return json.dumps(args, sort_keys=True, allow_nan=False)
 
 
-def _match(old: list[ToolCallEvent], new: list[ToolCallEvent]) -> dict[int, int]:
+_CallKey = tuple[str, str]
+
+
+def _keys(events: list[ToolCallEvent]) -> list[_CallKey]:
+    return [(event.tool_name, _canonical(event.args)) for event in events]
+
+
+def _match(old: list[_CallKey], new: list[_CallKey]) -> dict[int, int]:
     """Reserve exact matches first, then pair remaining calls by tool in order."""
     matches: dict[int, int] = {}
-    unused = set(range(len(old)))
-    for exact in (True, False):
+    available: dict[_CallKey, deque[int]] = defaultdict(deque)
+    for i, key in enumerate(old):
+        available[key].append(i)
+    for j, key in enumerate(new):
+        if queue := available.get(key):
+            matches[j] = queue.popleft()
 
-        def key(event: ToolCallEvent) -> tuple[str, str]:
-            return event.tool_name, _canonical(event.args) if exact else ""
-
-        available: dict[tuple[str, str], deque[int]] = defaultdict(deque)
-        for i, event in enumerate(old):
-            if i in unused:
-                available[key(event)].append(i)
-        for j, event in enumerate(new):
-            if j not in matches and (queue := available.get(key(event))):
+    if len(matches) < min(len(old), len(new)):
+        used = set(matches.values())
+        remaining: dict[str, deque[int]] = defaultdict(deque)
+        for i, (name, _) in enumerate(old):
+            if i not in used:
+                remaining[name].append(i)
+        for j, (name, _) in enumerate(new):
+            if j not in matches and (queue := remaining.get(name)):
                 matches[j] = queue.popleft()
-                unused.remove(matches[j])
     return matches
 
 
@@ -209,7 +226,10 @@ def normalized_events(cassette: Cassette, policy: Policy) -> list[ToolCallEvent]
 
 
 def detect_loops(events: list[ToolCallEvent], limit: int) -> list[Loop]:
-    counts = Counter((event.tool_name, _canonical(event.args)) for event in events)
+    return _loops(Counter(_keys(events)), limit)
+
+
+def _loops(counts: Counter[_CallKey], limit: int) -> list[Loop]:
     return [
         Loop(tool_name=name, args=json.loads(args), count=count)
         for (name, args), count in counts.items()
@@ -234,7 +254,8 @@ def diff_cassettes(
 
     old = normalized_events(baseline, policy)
     new = normalized_events(candidate, policy)
-    matches = _match(old, new)
+    old_keys, new_keys = _keys(old), _keys(new)
+    matches = _match(old_keys, new_keys)
     matched_old = sorted(matches.values())
     used = set(matched_old)
     added = [event for j, event in enumerate(new) if j not in matches]
@@ -250,10 +271,13 @@ def diff_cassettes(
         )
         if i != matched_old[rank]:
             reordered.append(match)
-        changes.extend(_changes(match, old[i].args, new[j].args))
+        if old_keys[i] != new_keys[j]:
+            changes.extend(_changes(match, old[i].args, new[j].args))
         result_changes.extend(_changes(match, old[i].result, new[j].result))
 
-    loops = detect_loops(new, policy.max_loops)
+    del old_keys  # Release serialized baseline arguments before building timelines.
+    counts = Counter(new_keys)
+    loops = _loops(counts, policy.max_loops)
     cost = percent_delta(
         baseline.metadata.total_cost_usd, candidate.metadata.total_cost_usd
     )
@@ -297,8 +321,6 @@ def diff_cassettes(
         elif latency > limit:
             failures.append(f"Latency increased by {latency:g}% (limit {limit:g}%)")
 
-    loop_keys = {(loop.tool_name, _canonical(loop.args)) for loop in loops}
-
     def timeline(
         events: list[ToolCallEvent], *, candidate_side: bool
     ) -> list[TimelineCall]:
@@ -333,11 +355,7 @@ def diff_cassettes(
             if index in result_changed:
                 labels.append("Result changed")
                 failed |= policy.fail_on_result_change
-            if (
-                candidate_side
-                and loop_keys
-                and (event.tool_name, _canonical(event.args)) in loop_keys
-            ):
+            if candidate_side and counts[new_keys[index]] > policy.max_loops:
                 labels.append("Loop")
                 failed = True
             calls.append(

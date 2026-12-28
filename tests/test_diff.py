@@ -335,3 +335,18 @@ def test_root_result_list_and_argument_named_result_are_separate() -> None:
     policy.ignore_fields.append("args.result.id")
     report = diff_cassettes(run(old), run(new), policy)
     assert not report.arg_diffs and report.passed
+
+
+def test_repeated_diff_values_respect_field_and_policy_context() -> None:
+    old = run(call("lookup", version="old", contact="old", tag="old"))
+    new = run(
+        call("lookup", version="415.555.0199", contact="415.555.0199", tag="account-7")
+    )
+    private = diff_cassettes(old, new, Policy(custom_redaction_patterns=["account-7"]))
+    assert {d.path: d.after for d in private.arg_diffs} == {
+        "/contact": "[REDACTED]",
+        "/version": "415.555.0199",
+        "/tag": "[REDACTED]",
+    }
+    public = diff_cassettes(old, new)
+    assert next(d.after for d in public.arg_diffs if d.path == "/tag") == "account-7"
