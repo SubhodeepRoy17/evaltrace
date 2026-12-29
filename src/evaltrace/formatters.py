@@ -50,6 +50,7 @@ def _sections(report: DiffReport) -> dict[str, list[str]]:
         ],
         "Argument diffs": _change_rows(report.arg_diffs),
         "Result diffs": _change_rows(report.result_diffs),
+        "Error diffs": _change_rows(report.error_diffs),
         "Loops": [
             f"{loop.count}x {loop.tool_name} {json.dumps(loop.args, sort_keys=True)}"
             for loop in report.loops_detected
@@ -78,10 +79,10 @@ def format_github_markdown(report: DiffReport) -> str:
     lines = [
         "## Evaltrace — " + ("PASS" if report.passed else "FAIL"),
         "",
-        "| Added | Removed | Reordered | Argument diffs | Result diffs | Loops | Cost | Latency |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Added | Removed | Reordered | Argument diffs | Result diffs | Error diffs | Loops | Cost | Latency |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         f"| {len(report.added_calls)} | {len(report.removed_calls)} | {len(report.reordered_calls)} "
-        f"| {len(report.arg_diffs)} | {len(report.result_diffs)} | {len(report.loops_detected)} "
+        f"| {len(report.arg_diffs)} | {len(report.result_diffs)} | {len(report.error_diffs)} | {len(report.loops_detected)} "
         f"| {_percent(report.cost_delta_pct)} | {_percent(report.latency_delta_pct)} |",
     ]
     for title, rows in _sections(report).items():
@@ -197,6 +198,7 @@ def format_html(report: DiffReport) -> str:
         )
     arguments = "".join(map(_change_html, report.arg_diffs))
     results = "".join(map(_change_html, report.result_diffs))
+    errors = "".join(map(_change_html, report.error_diffs))
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -217,6 +219,8 @@ def format_html(report: DiffReport) -> str:
 {arguments or "<p>No argument changes.</p>"}
 <h2>Result diffs · {len(report.result_diffs)}</h2>
 {results or "<p>No result changes.</p>"}
+<h2>Error diffs · {len(report.error_diffs)}</h2>
+{errors or "<p>No error changes.</p>"}
 </main></body></html>"""
 
 

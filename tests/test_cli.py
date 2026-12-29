@@ -971,3 +971,63 @@ def test_script_errors_do_not_print_traceback_secrets(
     failed = runner.invoke(app, [command, str(path), str(script)])
     assert failed.exit_code == 1 and "Agent script failed" in failed.output
     assert "privateCanary" not in failed.output
+
+
+@pytest.mark.parametrize("fmt", ["terminal", "markdown", "html", "json"])
+def test_error_only_diff_is_redacted_and_fails(
+    baseline: str, tmp_path: Path, fmt: str
+) -> None:
+    data = load_json(baseline)
+    data.events[0].result = None
+    save_json(data, baseline)
+    candidate = tmp_path / "failed.json"
+    data.events[0].error = "TimeoutError: Bearer secretCanary"
+    save_json(data, candidate)
+    check = runner.invoke(app, ["diff", baseline, str(candidate), "--format", fmt])
+    assert check.exit_code == 1
+    assert "secretCanary" not in check.output
+    assert "TimeoutError" in check.output and "[REDACTED]" in check.output
+    if fmt == "json":
+        assert len(json.loads(check.output)["error_diffs"]) == 1
+    else:
+        assert "Error diffs" in check.output
+
+
+def test_outputs_cannot_overwrite_inputs(
+    baseline: str, candidate: str, tmp_path: Path
+) -> None:
+    original = Path(baseline).read_bytes()
+    alias = tmp_path / "alias.json"
+    alias.hardlink_to(baseline)
+    other = tmp_path / "suite"
+    save_json(load_json(candidate), other / "before.json")
+    policy = tmp_path / "policy.yaml"
+    policy.write_text("max_loops: 5")
+    for command, output in [
+        (["diff", baseline, candidate], baseline),
+        (["diff", candidate, baseline], str(alias)),
+        (["diff", baseline, candidate, "--policy", str(policy)], str(policy)),
+        (["compare-many", candidate, baseline], baseline),
+        (["run", str(tmp_path), str(other)], baseline),
+        (["export", baseline, "--format", "jsonl"], baseline),
+        (["merge", candidate, baseline], baseline),
+        (["import", baseline], baseline),
+    ]:
+        check = runner.invoke(app, [*command, "--output", output])
+        assert check.exit_code == 2 and "separate" in check.output, check.output
+        assert Path(baseline).read_bytes() == original
+        assert policy.read_text() == "max_loops: 5"
+
+
+def test_failed_script_preserves_existing_recording(
+    baseline: str, tmp_path: Path
+) -> None:
+    original = Path(baseline).read_bytes()
+    script = tmp_path / "agent.py"
+    for code in (
+        "import missing_module_133",
+        "from evaltrace import trace\n@trace\ndef f(): return 42\nf()\nraise RuntimeError()",
+    ):
+        script.write_text(code)
+        assert runner.invoke(app, ["record", baseline, str(script)]).exit_code == 1
+        assert Path(baseline).read_bytes() == original

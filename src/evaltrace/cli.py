@@ -4,7 +4,6 @@ import time
 from enum import Enum
 from importlib.metadata import version as package_version
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import typer
 import yaml
@@ -39,7 +38,7 @@ from .privacy import Redactor, sanitize, scan
 from .project import initialize
 from .recorder import record
 from .replayer import CassetteMismatchError, InjectedFault, replay
-from .schema import load_json
+from .schema import _replace_file, load_json
 from .suite import collect_stats, compare_many, compare_suite
 
 app = typer.Typer(rich_markup_mode=None, add_completion=True)
@@ -180,12 +179,21 @@ def _input_error(exc: Exception) -> str:
     return str(exc) if type(exc) is ValueError else "Invalid input."
 
 
+def _check_output(output: Path | None, *inputs: Path) -> None:
+    """Reject input aliases, including hard links, before writing output."""
+    if output is None or not output.exists():
+        return
+    for source in inputs:
+        if source.exists() and output.samefile(source):
+            raise typer.BadParameter("Output must be separate from the input files.")
+
+
 def _write_report(content: str, output: Path | None, passed: bool) -> None:
     if output is None:
         typer.echo(content)
     else:
         try:
-            output.write_text(content, encoding="utf-8")
+            _replace_file(output, content)
         except OSError as exc:
             typer.echo("Cannot write report. Check paths and input files.", err=True)
             raise typer.Exit(2) from exc
@@ -214,6 +222,7 @@ def diff(
         _watch(baseline, candidate, policy)
         return
     try:
+        _check_output(output, baseline, candidate, policy or Path("evaltrace.yaml"))
         report = diff_cassettes(
             load_json(baseline),
             load_json(candidate),
@@ -245,6 +254,10 @@ def run(
 ) -> None:
     """Compare JSON files by name. A missing pair or failed policy exits 1."""
     try:
+        _check_output(output, policy or Path("evaltrace.yaml"))
+        if output is not None and output.exists():
+            for directory in (baseline_dir, candidate_dir):
+                _check_output(output, *directory.glob("*.json"))
         report = compare_suite(
             baseline_dir,
             candidate_dir,
@@ -282,6 +295,7 @@ def compare_many_command(
 ) -> None:
     """Rank candidates against one baseline by policy, cost, and latency."""
     try:
+        _check_output(output, baseline, *candidates, policy or Path("evaltrace.yaml"))
         report = compare_many(
             baseline, candidates, load_policy(policy) if policy else project_policy()
         )
@@ -465,20 +479,6 @@ def inspect_cassette(
         raise typer.Exit(2) from exc
 
 
-def _replace_file(destination: Path, content: str) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    stream = NamedTemporaryFile(
-        mode="w", dir=destination.parent, encoding="utf-8", delete=False
-    )
-    temporary = Path(stream.name)
-    try:
-        with stream:
-            stream.write(content)
-        temporary.replace(destination)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 @app.command()
 def redact(
     cassette_path: Path,
@@ -498,6 +498,7 @@ def redact(
     try:
         if output is not None and output.exists() and output.samefile(cassette_path):
             raise typer.BadParameter("Use --in-place to replace the input cassette.")
+        _check_output(output, policy or Path("evaltrace.yaml"))
         rules = load_policy(policy) if policy else project_policy()
         clean = sanitize(load_json(cassette_path), rules.patterns)
         content = clean.model_dump_json(indent=2)
@@ -526,6 +527,7 @@ class ExportFormat(str, Enum):
 def import_log(input_path: Path, output: Path = typer.Option(..., "--output")) -> None:
     """Convert a JSONL tool log to a cassette."""
     try:
+        _check_output(output, input_path)
         cassette = import_jsonl(input_path)
         _replace_file(output, cassette.model_dump_json(indent=2) + "\n")
     except (OSError, JsonlError) as exc:
@@ -544,6 +546,7 @@ def export_trace(
 ) -> None:
     """Write JSONL or a Mermaid sequence diagram to stdout or a file."""
     try:
+        _check_output(output, cassette_path, Path("evaltrace.yaml"))
         cassette = sanitize(load_json(cassette_path), project_policy().patterns)
         render = export_jsonl if format == ExportFormat.jsonl else export_mermaid
         content = render(cassette)
@@ -567,6 +570,7 @@ def merge(
     if len(paths) < 2:
         raise typer.BadParameter("Provide at least two cassettes.")
     try:
+        _check_output(output, *paths)
         merged = merge_cassettes([load_json(path) for path in paths])
         latency = merged.total_latency_ms
         _replace_file(output, merged.model_dump_json(indent=2) + "\n")

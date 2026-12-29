@@ -61,6 +61,7 @@ class DiffReport(Report):
     removed_calls: list[ToolCallEvent]
     reordered_calls: list[CallMatch]
     arg_diffs: list[JsonDiff]
+    error_diffs: list[JsonDiff] = Field(default_factory=list)
     result_diffs: list[JsonDiff] = Field(default_factory=list)
     loops_detected: list[Loop]
     cost_delta_pct: float | None
@@ -111,6 +112,7 @@ class DiffReport(Report):
             "added_calls": [public_event(e) for e in self.added_calls],
             "removed_calls": [public_event(e) for e in self.removed_calls],
             "arg_diffs": [change(d) for d in self.arg_diffs],
+            "error_diffs": [change(d) for d in self.error_diffs],
             "result_diffs": [change(d) for d in self.result_diffs],
             "loops_detected": [
                 loop.model_copy(
@@ -263,6 +265,7 @@ def diff_cassettes(
     reordered = []
     changes = []
     result_changes = []
+    error_changes = []
     # Compare ranks among matched calls so an insertion alone is not a reorder.
     for rank, j in enumerate(sorted(matches)):
         i = matches[j]
@@ -273,6 +276,8 @@ def diff_cassettes(
             reordered.append(match)
         if old_keys[i] != new_keys[j]:
             changes.extend(_changes(match, old[i].args, new[j].args))
+        if old[i].error != new[j].error:
+            error_changes.extend(_changes(match, old[i].error, new[j].error))
         result_changes.extend(_changes(match, old[i].result, new[j].result))
 
     del old_keys  # Release serialized baseline arguments before building timelines.
@@ -293,6 +298,7 @@ def diff_cassettes(
         )
     for enabled, field, diffs in (
         (policy.fail_on_argument_change, "arguments", changes),
+        (policy.fail_on_error_change, "errors", error_changes),
         (policy.fail_on_result_change, "results", result_changes),
     ):
         if enabled and diffs:
@@ -331,6 +337,10 @@ def diff_cassettes(
             d.candidate_index if candidate_side else d.baseline_index
             for d in result_changes
         }
+        error_changed = {
+            d.candidate_index if candidate_side else d.baseline_index
+            for d in error_changes
+        }
         moved = {
             m.candidate_index if candidate_side else m.baseline_index for m in reordered
         }
@@ -352,6 +362,9 @@ def diff_cassettes(
             if index in changed:
                 labels.append("Args changed")
                 failed |= policy.fail_on_argument_change
+            if index in error_changed:
+                labels.append("Error changed")
+                failed |= policy.fail_on_error_change
             if index in result_changed:
                 labels.append("Result changed")
                 failed |= policy.fail_on_result_change
@@ -378,6 +391,7 @@ def diff_cassettes(
         summary=(
             f"{len(added)} added, {len(removed)} removed, {len(reordered)} reordered, "
             f"{counted(len(changes), 'argument change')}, {counted(len(result_changes), 'result change')}, "
+            f"{counted(len(error_changes), 'error change')}, "
             f"{counted(len(loops), 'loop')}, {counted(len(failures), 'failure')}"
         ),
         added_calls=added,
@@ -385,6 +399,7 @@ def diff_cassettes(
         reordered_calls=reordered,
         arg_diffs=changes,
         result_diffs=result_changes,
+        error_diffs=error_changes,
         loops_detected=loops,
         cost_delta_pct=cost,
         latency_delta_pct=latency,

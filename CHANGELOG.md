@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.3
+
+- Report changed tool errors in all diff formats, including failures where both results are null. The new `fail_on_error_change` gate defaults to true. Set it to false for advisory reporting.
+- Propagate recording and replay sessions through standard thread-pool submissions. Record only outermost traced calls so nested tools replay without orphan events.
+- Check for unconsumed calls on normal replay exit even after a caught mismatch. Retry rejected calls before leaving the session.
+- Protect input files from output collisions, replace files atomically, and preserve existing recordings when a session fails.
+- Scope pytest recordings by module and class. Replay still reads unambiguous legacy files. Re-record older nested traces and same-named tests that shared a file.
+
 ## v1.3.2
 
 - Harden HMAC verification in strict and fuzzy replay across sync, async, and MCP calls. Reject invalid keys and changed credentials without consuming the matched event.

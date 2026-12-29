@@ -14,6 +14,7 @@ from typing import Any, ParamSpec, TypeVar, cast, overload
 
 from pydantic import JsonValue
 
+from ._threads import bind_session
 from .policy import Policy, project_policy
 from .privacy import (
     Redactor,
@@ -40,7 +41,7 @@ class _Recording:
     pending: set[str] = field(default_factory=set)
     closed: bool = False
 
-    def finish(self, path: str | Path) -> None:
+    def finish(self, path: str | Path, *, failed: bool = False) -> None:
         # Copied contexts can outlive their owner. Never persist an unfinished
         # call as a successful null result or wait for a suspended child here.
         with self.lock:
@@ -48,7 +49,8 @@ class _Recording:
             if self.pending:
                 events = self.cassette.events
                 events[:] = [event for event in events if event.id not in self.pending]
-        save_json(sanitize(self.cassette, self.patterns), path)
+        if not (failed and Path(path).is_file()):
+            save_json(sanitize(self.cassette, self.patterns), path)
 
 
 _active: ContextVar[_Recording | None] = ContextVar("evaltrace", default=None)
@@ -61,7 +63,7 @@ def record(
     *,
     policy: Policy | None = None,
 ) -> Iterator[Cassette]:
-    """Save a cassette on exit, including when a tool exception escapes.
+    """Save on exit. Failed sessions only write a new cassette, preserving prior files.
 
     Child tasks and explicitly copied contexts share this session. Join all
     workers before leaving the block. Calls still in progress at exit are
@@ -79,19 +81,17 @@ def record(
         )
     )
     session = _Recording(cassette, patterns, fingerprint_key())
-    token = _active.set(session)
-    try:
-        yield cassette
-    except BaseException as exc:
+    with bind_session(_active, session):
         try:
+            yield cassette
+        except BaseException as exc:
+            try:
+                session.finish(path, failed=True)
+            except Exception:
+                exc.add_note("Could not save cassette.")
+            raise
+        else:
             session.finish(path)
-        except Exception:
-            exc.add_note("Could not save cassette.")
-        raise
-    else:
-        session.finish(path)
-    finally:
-        _active.reset(token)
 
 
 def _snapshot_args(
@@ -146,6 +146,17 @@ def _snapshot_metadata(
     except Exception:
         # Optional instrumentation must not alter a tool's return or exception.
         return {}
+
+
+@contextmanager
+def _outer_call() -> Iterator[None]:
+    # Replay skips the entire tool body, including calls to other traced tools.
+    # A separately entered record() inside the body still gets its own session.
+    token = _active.set(None)
+    try:
+        yield
+    finally:
+        _active.reset(token)
 
 
 @contextmanager
@@ -255,7 +266,10 @@ def trace(
             session = _active.get()
             if session is None or session.closed:
                 return await func(*args, **kwargs)
-            with _capture(session, tool_name, metadata, func, args, kwargs) as complete:
+            with (
+                _outer_call(),
+                _capture(session, tool_name, metadata, func, args, kwargs) as complete,
+            ):
                 result = await func(*args, **kwargs)
                 complete(result)
             return result
@@ -277,7 +291,10 @@ def trace(
         session = _active.get()
         if session is None or session.closed:
             return func(*args, **kwargs)
-        with _capture(session, tool_name, metadata, func, args, kwargs) as complete:
+        with (
+            _outer_call(),
+            _capture(session, tool_name, metadata, func, args, kwargs) as complete,
+        ):
             result = func(*args, **kwargs)
             complete(result)
         return result

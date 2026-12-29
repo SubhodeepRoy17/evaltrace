@@ -288,3 +288,20 @@ def test_traceback_fragments_are_masked_as_complete_values(
     with record(path), pytest.raises(ValueError, match="Canary"):
         fail(message)
     assert "Canary" not in path.read_text(encoding="utf-8")
+
+
+def test_atomic_save_preserves_prior_file_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "record.json"
+    save_json(Cassette(), path)
+    previous = path.read_bytes()
+
+    def fail_replace(self: Path, target: Path) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"), record(path):
+        trace(lambda: "changed")()
+    assert path.read_bytes() == previous
+    assert list(tmp_path.iterdir()) == [path]

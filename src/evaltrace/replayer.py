@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from pydantic import JsonValue
 
+from ._threads import bind_session
 from .policy import FaultRule, Policy, filter_args, project_policy
 from .privacy import Redactor, fingerprint_key
 from .schema import Cassette, load_json
@@ -155,7 +156,6 @@ class _Replayer:
         )
         self.fuzzy = fuzzy
         self.ignored = ignored
-        self.mismatched = False
         self.closed = False
 
     def _inject(self, tool_name: str) -> None:
@@ -195,13 +195,7 @@ class _Replayer:
         names = (tool_name, self.safe.text(tool_name))
         for index, event in enumerate(self.remaining):
             if event.tool_name in names and _canonical(event.args) in actual:
-                try:
-                    verify_fingerprint(
-                        event.args_fingerprint, digest, self.key, self.safe
-                    )
-                except CassetteMismatchError:
-                    self.mismatched = True
-                    raise
+                verify_fingerprint(event.args_fingerprint, digest, self.key, self.safe)
                 # Consume even failed calls. Repeated fuzzy matches use recording order.
                 del self.remaining[index]
                 if self.rules:
@@ -212,7 +206,6 @@ class _Replayer:
             if not self.fuzzy:
                 break
 
-        self.mismatched = True
         if self.hide_details:
             message = (
                 "Tool or argument mismatch during replay."
@@ -278,17 +271,16 @@ def replay(
         rules,
         settings.fault_seed if seed is None else seed,
     )
-    token = _active_replay.set(player)
     completed = False
     try:
-        yield
-        completed = True
+        with bind_session(_active_replay, player):
+            yield
+            completed = True
     finally:
-        _active_replay.reset(token)
         with player.lock:
             player.closed = True
-            # Avoid reporting a second failure if the caller handled a mismatch.
-            if completed and player.remaining and not player.mismatched:
+            # A handled mismatch does not excuse unconsumed events.
+            if completed and player.remaining:
                 if player.hide_details:
                     raise CassetteMismatchError(
                         player.safe.text(

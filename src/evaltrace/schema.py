@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from math import fsum
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 
 from pydantic import (
@@ -92,10 +93,22 @@ def sum_costs(costs: Iterable[float]) -> float:
     return float(sum(Decimal(str(cost)) for cost in costs))
 
 
-def save_json(cassette: Cassette, path: str | Path) -> None:
-    destination = Path(path)
+def _replace_file(destination: Path, content: str) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(cassette.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    stream = NamedTemporaryFile(
+        mode="w", dir=destination.parent, encoding="utf-8", delete=False
+    )
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(content)
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def save_json(cassette: Cassette, path: str | Path) -> None:
+    _replace_file(Path(path), cassette.model_dump_json(indent=2) + "\n")
 
 
 def load_json(path: str | Path) -> Cassette:

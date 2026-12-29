@@ -350,3 +350,29 @@ def test_repeated_diff_values_respect_field_and_policy_context() -> None:
     }
     public = diff_cassettes(old, new)
     assert next(d.after for d in public.arg_diffs if d.path == "/tag") == "account-7"
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        (None, "TimeoutError: unavailable"),
+        ("TimeoutError: unavailable", None),
+        ("ValueError: old", "ValueError: new"),
+    ],
+)
+def test_error_changes_gate_null_results(before: str | None, after: str | None) -> None:
+    old = run(call("write"))
+    new = run(call("write"))
+    old.events[0].error = before
+    new.events[0].error = after
+    report = diff_cassettes(old, new)
+    assert not report.passed and not report.result_diffs
+    (change,) = report.error_diffs
+    assert (change.before, change.after) == (before, after)
+    assert report.candidate_timeline[0].failed
+    assert "Error changed" in report.baseline_timeline[0].labels
+    advisory = diff_cassettes(old, new, Policy(fail_on_error_change=False))
+    assert advisory.passed and advisory.error_diffs == report.error_diffs
+    assert not advisory.candidate_timeline[0].failed
+    same = diff_cassettes(old, old)
+    assert same.passed and not same.error_diffs

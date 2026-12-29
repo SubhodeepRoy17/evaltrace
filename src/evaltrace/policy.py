@@ -26,6 +26,7 @@ class Policy(BaseModel):
     fail_on_new_tool: bool = True
     fail_on_missing_tool: bool = True
     fail_on_argument_change: bool = True
+    fail_on_error_change: bool = True
     fail_on_result_change: bool = False
     fail_on_reordered_calls: bool = False
     max_cost_increase_pct: float = Field(default=20.0, ge=0)

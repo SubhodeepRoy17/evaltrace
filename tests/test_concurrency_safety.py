@@ -253,7 +253,10 @@ def test_concurrent_mismatches_are_private_and_do_not_consume_calls(
         return str(caught.value)
 
     policy = Policy(custom_redaction_patterns=[r"tenant-\d+"])
-    with replay(path, mode=mode, policy=policy):
+    with (
+        pytest.raises(CassetteMismatchError, match="end of replay"),
+        replay(path, mode=mode, policy=policy),
+    ):
         messages = shared_workers(mismatch)
         for owner, message in enumerate(messages):
             expected_text, actual_text = message.split("\nActual ")
@@ -450,3 +453,52 @@ def test_thread_contention_with_redacted_failures(tmp_path: Path) -> None:
     with replay(path, mode="fuzzy"):
         shared_workers(batch)
     assert sorted(live) == list(range(steps * _WORKERS))
+
+
+def test_plain_thread_pool_propagates_sessions_and_restores_workers(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "pool.json"
+    original = ThreadPoolExecutor.submit
+    calls = []
+
+    @trace
+    def tool(value: int) -> int:
+        calls.append(value)
+        return value
+
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(tool, 0).result() == 0
+        with record(path):
+            assert pool.submit(tool, 1).result() == 1
+            assert pool.submit(lambda: tool(2)).result() == 2
+        assert len(load_json(path).events) == 2
+        with replay(path):
+            assert pool.submit(tool, 1).result() == 1
+            with pytest.raises(CassetteMismatchError):
+                pool.submit(tool, 3).result()
+            assert pool.submit(lambda: tool(2)).result() == 2
+        assert pool.submit(tool, 4).result() == 4
+    assert calls == [0, 1, 2, 4]
+    assert ThreadPoolExecutor.submit is original
+
+
+def test_overlapping_sessions_share_pool_without_leaking(tmp_path: Path) -> None:
+    @trace
+    def tool(index: int) -> int:
+        pytest.fail("live tool during replay")
+
+    barrier = Barrier(2, timeout=10)
+    with ThreadPoolExecutor(2) as workers, ThreadPoolExecutor(2) as callers:
+
+        def exercise(index: int) -> int:
+            path = tmp_path / f"{index}.json"
+            event = ToolCallEvent(
+                id="1", tool_name="tool", args={"index": index}, result=index
+            )
+            save_json(Cassette(events=[event]), path)
+            with replay(path):
+                barrier.wait()
+                return workers.submit(tool, index).result()
+
+        assert list(callers.map(exercise, [1, 2])) == [1, 2]

@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+from contextlib import nullcontext
 from pathlib import Path
 from random import getstate
 from unittest.mock import patch
@@ -526,7 +527,12 @@ def test_replay_requires_fingerprint_key(
         elif case == "changed-api-key":
             supplied["api_key"] = "other-api-value"
 
-        with replay(path, mode):
+        on_exit = (
+            pytest.raises(CassetteMismatchError, match="end of replay")
+            if case in ("unset", "empty", "spaces", "wrong-key")
+            else nullcontext()
+        )
+        with on_exit, replay(path, mode):
             if case in ("valid", "legacy"):
                 assert await invoke(supplied) == "saved"
             else:
@@ -579,7 +585,10 @@ def test_fingerprint_mismatch_without_recording_policy(
 
     with record(path, policy=Policy(custom_redaction_patterns=["internal-[0-9]+"])):
         read("internal-123")
-    with replay(path, policy=Policy()):
+    with (
+        pytest.raises(CassetteMismatchError, match="end of replay"),
+        replay(path, policy=Policy()),
+    ):
         with pytest.raises(CassetteMismatchError) as caught:
             read("internal-123")
         assert "internal-123" not in str(caught.value)
@@ -661,7 +670,12 @@ def test_fuzzy_reordered_fingerprints_and_legacy_event(
     else:
         monkeypatch.setenv(env, key)
 
-    with replay(path, mode="fuzzy", policy=policy):
+    on_exit = (
+        nullcontext()
+        if key == original
+        else pytest.raises(CassetteMismatchError, match="end of replay")
+    )
+    with on_exit, replay(path, mode="fuzzy", policy=policy):
         if key == original:
             with pytest.raises(CassetteMismatchError, match="fingerprint mismatch"):
                 lookup("second", context("credential-a", "new"))
@@ -728,3 +742,58 @@ def test_fingerprint_diagnostics_omit_untrusted_details(
         assert all(
             value not in str(failure.value) for value in (key, digest, "private-value")
         )
+
+
+@pytest.mark.parametrize("mode", ["strict", "fuzzy"])
+def test_retry_does_not_excuse_missing_calls(tmp_path: Path, mode: str) -> None:
+    @trace
+    def read(index: int) -> int:
+        return index
+
+    path = tmp_path / "retry.json"
+    with record(path):
+        read(1)
+        read(2)
+    with (
+        pytest.raises(CassetteMismatchError, match="end of replay"),
+        replay(path, mode),
+    ):
+        with pytest.raises(CassetteMismatchError):
+            read(0)
+        assert read(1) == 1
+
+
+def test_nested_traced_tools_record_replayable_boundaries(tmp_path: Path) -> None:
+    calls = []
+
+    @trace
+    def inner(x: int) -> int:
+        calls.append(x)
+        return x + 1
+
+    @trace
+    def outer(x: int) -> int:
+        return inner(x) * 2
+
+    @trace
+    async def async_outer(x: int) -> int:
+        return outer(x)
+
+    async def exercise() -> None:
+        path = tmp_path / "nested.json"
+        with record(path) as cassette:
+            assert await async_outer(1) == 4
+            assert outer(2) == 6
+            assert inner(3) == 4
+        assert [e.tool_name for e in cassette.events] == [
+            "async_outer",
+            "outer",
+            "inner",
+        ]
+        with replay(path):
+            assert await async_outer(1) == 4
+            assert outer(2) == 6
+            assert inner(3) == 4
+
+    asyncio.run(exercise())
+    assert calls == [1, 2, 3]

@@ -24,7 +24,7 @@
 
 ![EvalTrace catches a repeated tool call and exits with code 1](https://raw.githubusercontent.com/SubhodeepRoy17/evaltrace/main/docs/evaltrace-diff.gif)
 
-[What's new in v1.3.2](CHANGELOG.md#v132) · [Contributing](#contributing)
+[What's new in v1.3.3](CHANGELOG.md#v133) · [Contributing](#contributing)
 
 </div>
 
@@ -117,7 +117,18 @@ with replay("cassettes/sdk.json"):
     assert lookup("A12") == live
 ```
 
-**Strict replay** checks tool name, sanitized arguments, and call order. Each recorded event can be used once. Changed, extra, or missing calls raise `CassetteMismatchError`. **Fuzzy replay** permits reordering and ignores `timestamp`, `uuid`, and `request_id` at any depth by default. Both modes enforce [recorded fingerprints](#security--privacy-limitations).
+**Strict replay** checks tool name, sanitized arguments, and call order. Each recorded event can be used once. A rejected call stays pending. If you catch a mismatch, retry the call and consume all outstanding events before leaving the session. Changed, extra, or missing calls raise `CassetteMismatchError`. **Fuzzy replay** permits reordering and ignores `timestamp`, `uuid`, and `request_id` at any depth by default. Both modes enforce [recorded fingerprints](#security--privacy-limitations).
+
+<details>
+<summary><strong>Nested tools and thread pools</strong></summary>
+
+EvalTrace records the outermost traced call. If a traced tool calls another traced tool, replay returns the outer result and skips both bodies. Re-record older traces that include both levels because their flat event lists lack parent IDs.
+
+During a session, EvalTrace temporarily wraps `ThreadPoolExecutor.submit` to carry the caller’s EvalTrace context into each job. Overlapping sessions share the hook, and the last session restores the original method. Standard thread pools can be created before the session. Submit work inside the session and wait for it to finish before exiting. Strict replay follows the order in which workers reach traced calls.
+
+Raw threads, process pools, custom executors that bypass `submit`, and references to `submit` saved before entering the session do not get this propagation. Traced calls without an active context can run live. For manually managed threads, run each job in a fresh `contextvars.copy_context()` captured in the submitting thread.
+
+</details>
 
 <details>
 <summary><strong>Wrap a registry and switch modes with environment variables</strong></summary>
@@ -249,16 +260,19 @@ pytest tests/test_inventory.py --evaltrace-mode=replay
 pytest tests/test_inventory.py --evaltrace-mode=off
 ```
 
-The fixture yields a `Path`. Recording replaces `tests/cassettes/test_inventory.json`. Replay is strict and requires the file. The default mode is `off`. Tests without the fixture are unaffected. Use unique test names across modules to avoid sharing a cassette.
+The fixture yields a `Path` under `tests/cassettes/`. Each module or class gets a directory named after its URL-encoded pytest node ID. For this example the file is `tests/cassettes/tests%2Ftest_inventory.py/test_inventory.json`. Running a single test uses the same path as running the whole suite.
+
+Replay is strict. If the scoped file is missing, EvalTrace can read a legacy `tests/cassettes/test_inventory.json` when the selected test name is unambiguous. Re-record colliding tests before selecting them individually. The default mode is `off`. Tests without the fixture are unaffected.
 
 ## Policy
 
-The starter policy fails on new or missing tool names, argument changes, a third identical call, or cost growth above 20%. Result changes and reordered calls appear in the report and are advisory by default.
+The starter policy fails on new or missing tool names, argument or error changes, a third identical call, or cost growth above 20%. Result changes and reordered calls appear in the report and are advisory by default.
 
 | Gate | Starter value | What it measures |
 | --- | --- | --- |
 | `fail_on_new_tool` / `fail_on_missing_tool` | `true` / `true` | Tool names appearing or disappearing entirely |
 | `fail_on_argument_change` | `true` | Changed arguments on matched calls |
+| `fail_on_error_change` | `true` | A matched call starts failing, recovers, or changes its recorded error |
 | `fail_on_result_change` | `false` | Changed JSON results, including nested objects and arrays |
 | `fail_on_reordered_calls` | `false` | Relative order of matched calls, excluding insertions |
 | `max_loops` | `2` | Total occurrences of a tool with identical arguments, even across intervening calls |
@@ -373,7 +387,7 @@ my-agent/
 └── .github/workflows/evaltrace.yml
 ```
 
-The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.3.2`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
+The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.3.3`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
 
 The workflow checks top-level `cassettes/*.json` files with `doctor`, compares matching names against the base branch, and flags removed recordings. It accepts an empty directory. Review and redact traces before committing them.
 
@@ -386,7 +400,7 @@ evaltrace replay --mode fuzzy cassettes/run.json agent.py
 evaltrace replay cassettes/run.json agent.py --fault-tool lookup --fault-type timeout
 ```
 
-Recording replaces the file. Append `--` followed by script arguments. Replay defaults to `--mode strict`. Leave `EVALTRACE_MODE` unset when the CLI controls a script that also uses `EvalTraceSession`.
+Successful recording replaces the file atomically. An uncaught failure preserves an existing recording. If the path is new, the recording can still capture the failure. Append `--` followed by script arguments. Replay defaults to `--mode strict`. Leave `EVALTRACE_MODE` unset when the CLI controls a script that also uses `EvalTraceSession`.
 
 The last command intentionally exits 1 on an uncaught timeout. Supply both fault flags together. They replace YAML rules for the run and apply to every matching call. Choose `timeout`, `rate_limit`, or `runtime_error`.
 
@@ -420,7 +434,7 @@ evaltrace diff "$base" "$next" --format json --output report.json
 evaltrace diff --watch "$base" "$next" --policy evaltrace.yaml
 ```
 
-Reports are written even when the policy fails. Open `report.html` offline for side-by-side timelines, expandable argument and result changes, and highlighted failures. Watch mode refreshes on changes to either file or the policy. It requires terminal output on stdout. Stop with Ctrl+C.
+Reports are written even when the policy fails. Choose an output path separate from your input files and policy. JSON reports list tool error changes under `error_diffs`, independently of `result_diffs`. Open `report.html` offline for side-by-side timelines, expandable argument and result changes, and highlighted failures. Watch mode refreshes on changes to either file or the policy. It requires terminal output on stdout. Stop with Ctrl+C.
 
 ```bash
 mkdir -p suite/baseline suite/candidate
@@ -484,20 +498,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@v1.3.2
+      - uses: SubhodeepRoy17/evaltrace@v1.3.3
         id: evaltrace
         with:
           baseline_dir: cassettes/baseline.json
           candidate_dir: cassettes/candidate.json
           policy_path: evaltrace.yaml
-          evaltrace_version: '1.3.2'
+          evaltrace_version: '1.3.3'
           comment_on_pr: 'true'
           fail_on_regression: 'true'
 ```
 
 All six inputs are optional. For a suite, set the path inputs to directories such as `suite/baseline` and `suite/candidate`. Two directories select `evaltrace run`, and two files select `evaltrace diff`. A missing default policy uses built-in settings.
 
-**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.3.2` action defaults to EvalTrace `1.3.2`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
+**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.3.3` action defaults to EvalTrace `1.3.3`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
 
 The [action](action.yml) writes a Markdown job summary and updates one bot comment on same-repository PRs. Fork PRs and jobs without comment permissions still get the summary. Set `comment_on_pr: 'false'` to skip comments and omit the write permission.
 
@@ -511,7 +525,7 @@ Add these four lines to `.pre-commit-config.yaml`. If you already have a `repos:
 ```yaml
 repos:
   - repo: https://github.com/SubhodeepRoy17/evaltrace
-    rev: v1.3.2
+    rev: v1.3.3
     hooks: [{id: evaltrace-doctor}]
 ```
 
