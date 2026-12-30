@@ -12,6 +12,10 @@ if TYPE_CHECKING:
 Row = list[tuple[str, str]]
 
 
+def printable(text: str) -> str:
+    return "".join(c if c.isprintable() else " " for c in text)
+
+
 def theme(mono: bool) -> dict[str, str]:
     if mono:
         return {
@@ -62,6 +66,7 @@ def span(style: str, text: str) -> tuple[str, str]:
 
 def screen(ui: "Workspace", columns: int, height: int) -> Row:
     from .workspace import COMMANDS
+    from .workspace_diff import FILTERS, wrap
 
     width = max(10, min(112, columns - 4))
     left = " " * max(0, (columns - width) // 2)
@@ -96,7 +101,15 @@ def screen(ui: "Workspace", columns: int, height: int) -> Row:
             row(span("coral", clip(notice_line, width)))
     rule()
     options = ui.suggestions
-    if options:
+    if ui.confirming and ui.comparison:
+        row(span("bad", " REPLACE BASELINE?  [y/N] "))
+        for label, file in (
+            ("From", ui.comparison.candidate),
+            ("To", ui.comparison.baseline),
+        ):
+            for part in wrap(f"{label}   {file.label}", width):
+                row(span("title", part))
+    elif options:
         row(
             span("mint", "COMMANDS"),
             span("muted", "   Type to filter   ·   Tab to complete"),
@@ -140,20 +153,42 @@ def screen(ui: "Workspace", columns: int, height: int) -> Row:
         )
         row(
             span("bad" if ui.status else "badge", badge),
-            span("title", "   " + ui.title),
+            span("title", "   " + clip(ui.title, width - len(badge) - 3)),
         )
-        rule()
+        if ui.comparison:
+            tabs = [
+                span(
+                    "selected" if ui.filter_key == key else "muted", f" {key} {label} "
+                )
+                for key, label in FILTERS.items()
+            ]
+            if width < 48:
+                row(*tabs[:3])
+                row(*tabs[3:])
+            else:
+                row(*tabs)
+        else:
+            rule()
         limit = max(1, height - len(rows) - 1)
         lines = [] if ui.task else ui.lines(width)
         ui.scroll = min(ui.scroll, max(0, len(lines) - limit))
         for line in lines[ui.scroll : ui.scroll + limit]:
             style = (
                 "coral"
-                if "FAIL" in line or "ERROR" in line
+                if "FAIL" in line or "ERROR" in line or line.startswith("! ")
                 else "mint"
                 if "PASS" in line or "█" in line
                 else "blue"
-                if line.startswith(("/", "#"))
+                if line.startswith(
+                    (
+                        "/",
+                        "#",
+                        "◆ ",
+                        "  Argument diffs",
+                        "  Result diffs",
+                        "  Error diffs",
+                    )
+                )
                 else "title"
                 if line.endswith("diffs")
                 else ""

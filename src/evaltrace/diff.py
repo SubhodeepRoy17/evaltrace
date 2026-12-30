@@ -251,6 +251,13 @@ def diff_cassettes(
     baseline: Cassette, candidate: Cassette, policy: Policy | None = None
 ) -> DiffReport:
     """Compare calls using zero-based positions. Load YAML separately with load_policy()."""
+    return _compare_cassettes(baseline, candidate, policy)[0]
+
+
+def _compare_cassettes(
+    baseline: Cassette, candidate: Cassette, policy: Policy | None
+) -> tuple[DiffReport, dict[int, int], set[int]]:
+    """Retain alignment and loop positions independently of masked display labels."""
     supplied_policy = policy
     policy = policy or Policy(fail_on_argument_change=False)
 
@@ -327,6 +334,8 @@ def diff_cassettes(
         elif latency > limit:
             failures.append(f"Latency increased by {latency:g}% (limit {limit:g}%)")
 
+    loop_indices: set[int] = set()
+
     def timeline(
         events: list[ToolCallEvent], *, candidate_side: bool
     ) -> list[TimelineCall]:
@@ -369,6 +378,7 @@ def diff_cassettes(
                 labels.append("Result changed")
                 failed |= policy.fail_on_result_change
             if candidate_side and counts[new_keys[index]] > policy.max_loops:
+                loop_indices.add(index)
                 labels.append("Loop")
                 failed = True
             calls.append(
@@ -407,4 +417,5 @@ def diff_cassettes(
     ).with_policy(supplied_policy)
     # Grade the original values first. Python callers must also receive masked
     # entries, including values extracted from below sensitive parent keys.
-    return report.model_copy(update=report._display_fields(Redactor(policy.patterns)))
+    masked = report.model_copy(update=report._display_fields(Redactor(policy.patterns)))
+    return masked, matches, loop_indices

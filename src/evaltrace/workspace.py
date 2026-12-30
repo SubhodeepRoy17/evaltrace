@@ -10,11 +10,13 @@ from functools import cache
 from pathlib import Path
 from threading import Thread
 
+import typer
 import yaml
 from packaging.version import Version
 from prompt_toolkit import Application
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
@@ -25,7 +27,8 @@ from . import __version__, updates
 from .policy import project_policy
 from .privacy import Redactor
 from .schema import load_json
-from .workspace_view import screen, theme
+from .workspace_diff import Comparison, FILTERS, render_diff, terminal_pair
+from .workspace_view import printable, screen, theme
 
 COMMANDS = {
     "inspect": "Explore the tool timeline",
@@ -49,10 +52,6 @@ COMMANDS = {
     "help": "Show commands and keyboard shortcuts",
     "exit": "Close the workspace",
 }
-
-
-def printable(text: str) -> str:
-    return "".join(c if c.isprintable() else " " for c in text)
 
 
 @dataclass(frozen=True)
@@ -152,6 +151,9 @@ class Workspace:
         self.history: list[str] = []
         self.history_index = 0
         self.notice = self.hint = ""
+        self.comparison: Comparison | None = None
+        self.filter_key = "1"
+        self.confirming = False
         self.report: list[str] = []
         self._wrapped: list[str] = []
         self._width = 0
@@ -186,6 +188,10 @@ class Workspace:
 
     def lines(self, width: int) -> list[str]:
         if self._width != width:
+            if self.comparison:
+                self._wrapped = render_diff(self.comparison, width, self.filter_key)
+                self._width = width
+                return self._wrapped
             wrap = textwrap.TextWrapper(
                 width=width, subsequent_indent="  ", break_on_hyphens=False
             )
@@ -206,6 +212,9 @@ class Workspace:
         self.action = self.title = self.hint = ""
         self.script = []
         self.baseline = self.status = None
+        self.comparison = None
+        self.confirming = False
+        self.filter_key = "1"
         self.report = []
         self._wrapped = []
         self._width = 0
@@ -371,6 +380,21 @@ class Workspace:
     async def _run(self, args: list[str]) -> None:
         proc = None
         try:
+            pair = terminal_pair(args[1:]) if args[0] == "diff" else None
+            if pair:
+                try:
+                    view = await asyncio.to_thread(Comparison.read, *pair)
+                except (OSError, ValueError, RecursionError, yaml.YAMLError):
+                    self.status = 2
+                    self.report = [
+                        "Cannot compare cassettes. Check paths and input files."
+                    ]
+                    return
+                self.comparison = view
+                self.status = int(not view.report.passed)
+                self.title = f"{view.baseline.label}  →  {view.candidate.label}"
+                self.report = [view.report.summary]
+                return
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-P",
@@ -413,8 +437,52 @@ class Workspace:
         except (OSError, ValueError):
             self.status, self.report = 2, ["Could not start the command."]
 
+    def confirm_promotion(self, accept: bool) -> None:
+        if not self.confirming or not self.comparison:
+            return
+        self.confirming = False
+        if not accept:
+            self.hint = "Cancelled. Baseline unchanged."
+            return
+        try:
+            self.comparison.promote()
+        except (OSError, ValueError, typer.BadParameter):
+            self.hint = "Not promoted. Check files and compare again."
+            return
+        self.home()
+        self.hint = "Promoted candidate to baseline."
+        self.app.create_background_task(self.scan())
+
     def _bindings(self) -> None:
         bind = self.keys.add
+
+        reviewing = Condition(
+            lambda: (
+                self.comparison is not None
+                and not self.text
+                and not self.task
+                and not self.confirming
+            )
+        )
+        confirming = Condition(lambda: self.confirming)
+
+        @bind("a", filter=reviewing)
+        def promote(event: KeyPressEvent) -> None:
+            self.confirming = True
+            self.hint = ""
+
+        @bind("<any>", filter=confirming, eager=True)
+        def answer(event: KeyPressEvent) -> None:
+            self.confirm_promotion(event.data in {"y", "Y"})
+
+        def filter_calls(event: KeyPressEvent) -> None:
+            key = event.data
+            self.filter_key = "1" if self.filter_key == key else key
+            self._width = self.scroll = 0
+            self.hint = ""
+
+        for key in FILTERS:
+            bind(key, filter=reviewing)(filter_calls)
 
         @bind("enter")
         def accept(event: KeyPressEvent) -> None:
@@ -519,7 +587,7 @@ class Workspace:
                 else ""
             )
 
-        @bind("escape", eager=True)
+        @bind("escape", eager=True, filter=~confirming)
         @bind("c-c")
         def back(event: KeyPressEvent) -> None:
             if self.task:
@@ -550,10 +618,14 @@ class Workspace:
 
         def footer() -> list[tuple[str, str]]:
             width = self.app.output.get_size().columns
+            if self.confirming:
+                return [("class:coral", "  Replace baseline? [y/N]")]
             if self.hint:
                 return [("class:blue", "  " + self.hint)]
             if self.task:
                 keys = "Ctrl+C Cancel"
+            elif self.comparison and not self.text:
+                keys = "a Promote   Esc Back   ↑↓ Scroll   / Commands"
             elif self.report and not self.text:
                 keys = "↑↓ Scroll   PgUp PgDn   Esc Browser   / Commands   Ctrl+D Exit"
             elif self.action == "script":

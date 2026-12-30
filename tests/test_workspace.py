@@ -211,3 +211,150 @@ def test_actual_report_survives_running_frame_and_resize(
     assert "Argument diffs" in render(ui)
     assert "EXIT 1" in render(ui, 55, 22)
     assert "FAIL" in render(ui)
+
+
+def reviewed(baseline: str | Path, candidate: str | Path) -> Workspace:
+    ui = Workspace()
+    asyncio.run(ui._run(["diff", str(baseline), str(candidate)]))
+    assert ui.comparison
+    return ui
+
+
+def keys(ui: Workspace, text: str) -> None:
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+    ):
+        pipe.send_text(text + "\x04")
+        ui.run()
+
+
+def test_aligned_changes_and_filters(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EVALTRACE_NO_UPDATE_CHECK", "1")
+
+    def tool(name: str, **kwargs) -> ToolCallEvent:
+        return ToolCallEvent(id=name, tool_name=name, args={}, **kwargs)
+
+    a, b = tool("stable"), tool("fetch", result="ok")
+    updated = tool("fetch", error="Bearer tokenSecret", result="failed")
+    retries = [tool("retry")] * 3
+    save_json(Cassette(events=[a, b, tool("drop")]), "a.json")
+    save_json(Cassette(events=[updated, *retries, a]), "b.json")
+    ui = reviewed("a.json", "b.json")
+    wide = render(ui, 100, 50)
+    assert "BASELINE" in wide and "CANDIDATE" in wide
+    assert any(
+        "#2 fetch" in row and "│" in row and "#1 fetch" in row
+        for row in wide.splitlines()
+    )
+    assert "Result diffs" in wide and "Error diffs" in wide and "Loop" in wide
+    assert "tokenSecret" not in wide
+    narrow = render(ui, 45, 60)
+    assert "Baseline   #2 fetch" in narrow and "Candidate  #1 fetch" in narrow
+    assert "│" not in narrow
+    for key, present, absent in [
+        ("2", "drop", "stable"),
+        ("3", "fetch", "retry"),
+        ("4", "retry", "fetch"),
+        ("5", "No cost increase", "retry"),
+        ("1", "stable", "No cost increase"),
+    ]:
+        keys(ui, key)
+        text = render(ui, 100, 60)
+        assert present in text and absent not in text
+
+
+def test_diff_masks_payloads_and_paths(imported_traces) -> None:
+    old, new, secrets = imported_traces
+    ui = reviewed(old, new)
+    for width in (52, 110):
+        text = render(ui, width, 100)
+        assert "Argument diffs" in text and "[REDACTED]" in text
+        assert not any(secret in text for secret in secrets)
+    ui.confirming = True
+    prompt = render(ui)
+    assert "[y/N]" in prompt and not any(secret in prompt for secret in secrets)
+
+
+def test_cost_filter_and_toggle(baseline, candidate, monkeypatch) -> None:
+    monkeypatch.setenv("EVALTRACE_NO_UPDATE_CHECK", "1")
+    ui = reviewed(baseline, candidate)
+    keys(ui, "5")
+    text = render(ui)
+    assert "+10.00%" in text and "$0.01" in text and "$0.011" in text
+    assert "read_index" not in text
+    keys(ui, "5")
+    assert "read_index" in render(ui)
+
+
+@pytest.mark.parametrize("answer", ["n", "\r", "\x1b", "\x03", "y"])
+def test_promotion_keys(baseline, candidate, answer, monkeypatch) -> None:
+    monkeypatch.setenv("EVALTRACE_NO_UPDATE_CHECK", "1")
+    old, new = Path(baseline), Path(candidate)
+    original, proposed = old.read_bytes(), new.read_bytes()
+    ui = reviewed(old, new)
+    keys(ui, "a" + answer)
+    assert not ui.confirming
+    assert new.read_bytes() == proposed
+    if answer == "y":
+        assert old.read_bytes() == proposed
+        assert "Promoted" in ui.hint
+    else:
+        assert old.read_bytes() == original
+        assert "Cancelled" in ui.hint
+
+
+@pytest.mark.parametrize("change", ["alias", "baseline", "candidate", "replace"])
+def test_promotion_refuses_unsafe_changes(
+    baseline, candidate, change, monkeypatch
+) -> None:
+    old, new = Path(baseline), Path(candidate)
+    if change == "alias":
+        new.unlink()
+        new.hardlink_to(old)
+    ui = reviewed(old, new)
+    if change == "baseline":
+        old.write_bytes(b"changed")
+    if change == "candidate":
+        new.write_bytes(b"changed")
+    if change == "replace":
+        monkeypatch.setattr(Path, "replace", Mock(side_effect=PermissionError()))
+    original = {p: p.read_bytes() for p in old.parent.iterdir() if p.is_file()}
+    ui.confirming = True
+    ui.confirm_promotion(True)
+    assert "Not promoted" in ui.hint
+    assert {p: p.read_bytes() for p in old.parent.iterdir() if p.is_file()} == original
+
+
+def test_custom_policy_masking_labels_preserves_event_indices(repeated: str) -> None:
+    save_json(Cassette(), "empty.json")
+    Path("mask.yaml").write_text("custom_redaction_patterns: ['Added|Loop|gamma']")
+    ui = Workspace()
+    asyncio.run(
+        ui._run(
+            [
+                "diff",
+                "--policy=mask.yaml",
+                "empty.json",
+                repeated,
+                "--format",
+                "terminal",
+            ]
+        )
+    )
+    ui.filter_key = "4"
+    output = render(ui, 100, 30)
+    assert output.count("read_index") == 3
+    assert "Added" not in output and "gamma" not in output
+
+
+def test_workspace_diff_file_export_stays_on_cli(baseline: str, candidate: str) -> None:
+    ui = Workspace()
+    ui.app = Mock()
+    asyncio.run(
+        ui._run(
+            ["diff", baseline, candidate, "--format", "json", "--output", "diff.json"]
+        )
+    )
+    assert ui.comparison is None
+    assert json.loads(Path("diff.json").read_text())["arg_diffs"]

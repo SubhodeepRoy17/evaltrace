@@ -127,6 +127,10 @@ Run `evaltrace` in your project directory. The workspace finds JSON recordings u
 | Esc / Ctrl+C | Go back or cancel a running command. |
 | Ctrl+D or `/exit` | Close the workspace. |
 
+In a diff, use **1** for all calls, **2** for policy failures, **3** for changed errors, **4** for loops, or **5** for a cost increase across the whole cassette. Press the same filter again to clear it. Matched calls appear side by side, or stacked in narrow terminals.
+
+Press **a** to review the source and destination, then **y** to replace the baseline atomically with the original candidate file. Enter or Esc cancels. Promotion checks both files for changes since the comparison. Display redaction does not scrub the file being copied.
+
 You can also enter commands with explicit paths inside the workspace.
 
 ```text

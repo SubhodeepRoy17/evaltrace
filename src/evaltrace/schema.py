@@ -93,10 +93,14 @@ def sum_costs(costs: Iterable[float]) -> float:
     return float(sum(Decimal(str(cost)) for cost in costs))
 
 
-def _replace_file(destination: Path, content: str) -> None:
+def _replace_file(destination: Path, content: str | bytes) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
+    binary = isinstance(content, bytes)
     stream = NamedTemporaryFile(
-        mode="w", dir=destination.parent, encoding="utf-8", delete=False
+        mode="wb" if binary else "w",
+        dir=destination.parent,
+        encoding=None if binary else "utf-8",
+        delete=False,
     )
     temporary = Path(stream.name)
     try:
