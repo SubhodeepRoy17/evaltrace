@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.0
+
+- Compare matched tool calls side by side in the workspace, with stacked rows on narrow screens. Filter policy failures, error changes, loops and cost increases.
+- Press `a` to review a baseline replacement and `y` to confirm. Promotion checks both files for changes and replaces the baseline atomically.
+- Import nested or flat OpenTelemetry JSON spans and export redacted OTLP JSON with `--format otel`. JSONL remains the default import format.
+- Preview and promote batches with `update-baseline`. Find potentially unused recordings with `prune`, which requires `--delete` and confirmation to remove files.
+
 ## v1.4.0
 
 - Open a keyboard-driven workspace with `evaltrace` in an interactive terminal. Filter recordings, preview tool latency and errors, and track total calls and cost.

@@ -22,9 +22,9 @@
 
 **[Quickstart](#quickstart) · [Workspace](#terminal-workspace) · [Python SDK](#python-sdk) · [MCP](#zero-code-mcp-proxy) · [Pytest](#pytest-native-mode) · [Policy](#policy) · [CLI](#terminal-command-reference) · [CI/CD](#cicd) · [Security](#security--privacy-limitations)**
 
-![EvalTrace workspace showing a cassette list and two failed stock checks](https://raw.githubusercontent.com/SubhodeepRoy17/evaltrace/main/docs/workspace.png)
+![EvalTrace compares check_stock calls side by side. The SKU changed from A12 to B34 and availability changed from true to false.](https://raw.githubusercontent.com/SubhodeepRoy17/evaltrace/main/docs/workspace-diff.png)
 
-[What's new in v1.4.0](CHANGELOG.md#v140) · [Contributing](#contributing)
+[What's new in v1.5.0](CHANGELOG.md#v150) · [Review a diff](#review-a-diff) · [OpenTelemetry](#opentelemetry) · [Maintain cassettes](#maintain-cassettes) · [Contributing](#contributing)
 
 </div>
 
@@ -111,7 +111,14 @@ This example deliberately exits **1**. Use the same comparison in [CI](#cicd) or
 
 ## Terminal workspace
 
-Run `evaltrace` in your project directory. The workspace finds JSON recordings under `cassettes/` and `tests/cassettes/`. Type part of a filename to filter, then use ↑ and ↓ to preview tool latency and errors. Press **Enter** to inspect a run or **F3** to pick a baseline and candidate.
+Run `evaltrace` in your project directory to open the interactive workspace introduced in **v1.4.0**. It finds recordings under `cassettes/` and `tests/cassettes/`. Type part of a filename to filter, then use ↑ and ↓ to preview latency and errors. Press **Enter** to inspect a run.
+
+<details>
+<summary>View the v1.4.0 cassette browser</summary>
+
+![Cassette browser with totals, latency bars and two failed stock checks](https://raw.githubusercontent.com/SubhodeepRoy17/evaltrace/v1.4.0/docs/workspace.png)
+
+</details>
 
 | Shortcut | Action |
 | --- | --- |
@@ -127,9 +134,19 @@ Run `evaltrace` in your project directory. The workspace finds JSON recordings u
 | Esc / Ctrl+C | Go back or cancel a running command. |
 | Ctrl+D or `/exit` | Close the workspace. |
 
-In a diff, use **1** for all calls, **2** for policy failures, **3** for changed errors, **4** for loops, or **5** for a cost increase across the whole cassette. Press the same filter again to clear it. Matched calls appear side by side, or stacked in narrow terminals.
+### Review a diff
 
-Press **a** to review the source and destination, then **y** to replace the baseline atomically with the original candidate file. Enter or Esc cancels. Promotion checks both files for changes since the comparison. Display redaction does not scrub the file being copied.
+In **v1.5.0**, press **F3** and choose the Quickstart baseline, then the candidate. EvalTrace aligns matching calls even when their order changes. Wide terminals show both runs side by side. Narrow terminals stack them. Look for the changed `/sku` in the argument diff and the exit code at the top.
+
+| Key | Show |
+| --- | --- |
+| **1** | All calls, including additions and removals |
+| **2** | Policy failures and the calls that failed |
+| **3** | Calls whose error changed |
+| **4** | Calls in a detected loop |
+| **5** | Baseline and candidate totals if the cassette cost increased |
+
+Press a filter again to clear it. To accept an intentional change, press **a** to review the source and destination, then **y** to promote the candidate. **Enter** or **Esc** cancels. EvalTrace checks both files for changes before replacing the baseline atomically. The copy preserves the original candidate bytes, including any secrets masked on screen.
 
 You can also enter commands with explicit paths inside the workspace.
 
@@ -143,6 +160,47 @@ Run only trusted scripts. Both record and replay execute your Python script with
 **Update notices.** The workspace checks PyPI in the background and caches a successful version lookup for 24 hours. It sends no cassette data and never installs updates. Use `/update` to check again or set `EVALTRACE_NO_UPDATE_CHECK=1` to disable checks. To upgrade, exit and run `python -m pip install --upgrade evaltrace`.
 
 Direct commands and `evaltrace --help` skip the workspace and update check. With CI set or input or output redirected, bare `evaltrace` prints help. Set `NO_COLOR=1` for monochrome output.
+
+## OpenTelemetry
+
+Exchange tool calls with OpenTelemetry using OTLP JSON. Try a round-trip with the Quickstart recording, or start with a trace exported by your instrumented application.
+
+```bash
+evaltrace export cassettes/baseline.json --format otel --output spans.json
+evaltrace import spans.json --format otel --output cassettes/imported.json
+evaltrace doctor cassettes/imported.json
+```
+
+Import reads nested `resourceSpans` or flat span arrays in file order. It extracts tool names, arguments, results, error status and duration, then sums reported token usage and cost. Import and export both apply project redaction rules. No OpenTelemetry SDK is required.
+
+Export creates a new trace. Keep the source trace for parent relationships and unrelated spans, and the original cassette for MCP discovery and credential fingerprints. Omitting `--format` on import selects JSONL.
+
+## Maintain cassettes
+
+**Review a batch before replacing baselines.** Start with the two Quickstart recordings. The commands below preview the changes without writing to the baseline.
+
+```bash
+mkdir -p suite/baseline suite/candidate
+cp cassettes/baseline.json suite/baseline/inventory.json
+cp cassettes/candidate.json suite/candidate/inventory.json
+evaltrace update-baseline suite/baseline suite/candidate --policy evaltrace.yaml --dry-run
+```
+
+```text
+New: 0  Updated: 1  Unchanged: 0  Policy-failing: 1
+No files written.
+```
+
+Remove `--dry-run` to get a confirmation prompt. EvalTrace pairs top-level JSON files by name and grades matched pairs. Approval copies all new and changed candidates, **including policy failures**, with an atomic replacement per file. Baseline-only files stay in place. Use `--yes` to skip the prompt after review.
+
+**Find potentially unused recordings.** Preview is the default. EvalTrace scans test sources and GitHub workflows for references, including pytest fixture names, suite directories and globs. Check for dynamically constructed paths before deleting anything.
+
+```bash
+evaltrace prune cassettes --tests-dir tests --dry-run
+evaltrace prune cassettes --delete
+```
+
+`--delete` asks for confirmation and rechecks the list before removing files.
 
 ## Python SDK
 
@@ -430,7 +488,7 @@ my-agent/
 └── .github/workflows/evaltrace.yml
 ```
 
-The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.4.0`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
+The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.5.0`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
 
 The workflow checks top-level `cassettes/*.json` files with `doctor`, compares matching names against the base branch, and flags removed recordings. It accepts an empty directory. Review and redact traces before committing them.
 
@@ -465,19 +523,6 @@ evaltrace merge cassettes/baseline.json cassettes/candidate.json --output merged
 - `inspect` scales latency bars to the slowest call. `--full` expands masked previews. `stats` summarizes tool usage, latency, recorded tokens, costs, and loops.
 - `merge` requires at least two files. It renumbers events in input order and sums usage. It preserves event payloads and omits MCP discovery exchanges.
 
-### Maintain cassettes
-
-```bash
-evaltrace update-baseline suite/baseline suite/candidate --policy evaltrace.yaml --dry-run
-evaltrace update-baseline suite/baseline suite/candidate
-evaltrace prune cassettes --tests-dir tests --dry-run
-evaltrace prune cassettes --delete
-```
-
-`update-baseline` pairs top-level JSON files by name. The preview counts policy failures among matched pairs. Confirmation or `--yes` copies all new and changed candidates, including failures, with an atomic replacement per file. Baseline-only files stay in place. Copies preserve the original contents, so review sensitive data before promoting.
-
-`prune` previews potential orphans by default. It searches test sources and GitHub workflows for static references, including pytest fixture names. Dynamic paths can be missed. Review the list before using `--delete`, which also asks for confirmation.
-
 ### Compare, watch, and rank runs
 
 ```bash
@@ -506,6 +551,16 @@ evaltrace compare-many "$base" "$next" "$base" --policy evaltrace.yaml --format 
 
 `compare-many` accepts one baseline followed by one or more candidates. Here the baseline doubles as a control. Passing runs rank first, then cost, summed latency, and path break ties. The best passing run is highlighted. Choose `--format terminal`, `markdown`, or `json`. Any failed candidate makes the command exit 1.
 
+### Baseline updates and cleanup
+
+```bash
+evaltrace update-baseline suite/baseline suite/candidate --dry-run
+evaltrace update-baseline suite/baseline suite/candidate --policy evaltrace.yaml
+evaltrace prune cassettes
+```
+
+See [cassette maintenance](#maintain-cassettes) for `--yes`, `--tests-dir` and `--delete`.
+
 ### MCP, import, and export
 
 ```bash
@@ -514,14 +569,14 @@ evaltrace proxy --url http://127.0.0.1:8000/mcp --record cassettes/remote.json
 evaltrace proxy --replay cassettes/mcp.json
 evaltrace export cassettes/baseline.json --format jsonl --output calls.jsonl
 evaltrace import calls.jsonl --output restored.json
+evaltrace export restored.json --format otel --output spans.json
 evaltrace import spans.json --format otel --output cassettes/tools.json
-evaltrace export cassettes/tools.json --format otel --output trace.json
 evaltrace export restored.json --format mermaid --output trace.mmd
 ```
 
 Run each proxy command separately from an MCP client. See [MCP setup](#zero-code-mcp-proxy) for upstream requirements. Import requires `--output` and defaults to `--format jsonl`. Export accepts `jsonl`, `otel`, or `mermaid` and defaults to stdout. JSONL uses one tool call per line. Both `latency` and `latency_ms` use milliseconds. Run metadata travels in `_evaltrace` on the first line. Keep the original cassette for MCP discovery.
 
-OpenTelemetry import reads OTLP JSON `resourceSpans` or flat span arrays in file order. It extracts tool calls, sums their reported usage, and applies project redaction rules before saving. Export writes a new trace with redacted tool attributes. Keep the original cassette for credential fingerprints and the original trace for unrelated spans and parent relationships.
+See [OpenTelemetry](#opentelemetry) for supported trace shapes and round-trip limitations.
 
 </details>
 
@@ -558,20 +613,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@v1.4.0
+      - uses: SubhodeepRoy17/evaltrace@v1.5.0
         id: evaltrace
         with:
           baseline_dir: cassettes/baseline.json
           candidate_dir: cassettes/candidate.json
           policy_path: evaltrace.yaml
-          evaltrace_version: '1.4.0'
+          evaltrace_version: '1.5.0'
           comment_on_pr: 'true'
           fail_on_regression: 'true'
 ```
 
 All six inputs are optional. For a suite, set the path inputs to directories such as `suite/baseline` and `suite/candidate`. Two directories select `evaltrace run`, and two files select `evaltrace diff`. A missing default policy uses built-in settings.
 
-**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.4.0` action defaults to EvalTrace `1.4.0`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
+**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.5.0` action defaults to EvalTrace `1.5.0`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
 
 The [action](action.yml) writes a Markdown job summary and updates one bot comment on same-repository PRs. Fork PRs and jobs without comment permissions still get the summary. Set `comment_on_pr: 'false'` to skip comments and omit the write permission.
 
@@ -585,7 +640,7 @@ Add these four lines to `.pre-commit-config.yaml`. If you already have a `repos:
 ```yaml
 repos:
   - repo: https://github.com/SubhodeepRoy17/evaltrace
-    rev: v1.4.0
+    rev: v1.5.0
     hooks: [{id: evaltrace-doctor}]
 ```
 
