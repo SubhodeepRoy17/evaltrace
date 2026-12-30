@@ -1031,3 +1031,54 @@ def test_failed_script_preserves_existing_recording(
         script.write_text(code)
         assert runner.invoke(app, ["record", baseline, str(script)]).exit_code == 1
         assert Path(baseline).read_bytes() == original
+
+
+@pytest.mark.parametrize("fmt", ["otel", "jsonl"])
+def test_cli_trace_formats_roundtrip_and_collision(
+    baseline: str, tmp_path: Path, fmt: str
+) -> None:
+    output = tmp_path / "sub" / "trace.json"
+    restored = tmp_path / "restored.json"
+    args = ["export", baseline, "--format", fmt]
+    stdout = runner.invoke(app, args)
+    assert stdout.exit_code == 0, stdout.output
+    saved = runner.invoke(app, [*args, "--output", str(output)])
+    assert saved.exit_code == 0 and not saved.output
+    assert output.read_text(encoding="utf-8") == stdout.output
+    if fmt == "otel":
+        assert "resourceSpans" in json.loads(stdout.output)
+    imported = ["import", str(output), "--format", fmt]
+    result = runner.invoke(app, [*imported, "--output", str(restored)])
+    assert result.exit_code == 0, result.output
+    assert load_json(restored) == load_json(baseline)
+    for command in (args, imported):
+        source = Path(command[1])
+        original = source.read_bytes()
+        alias = tmp_path / (command[0] + ".json")
+        alias.hardlink_to(source)
+        for target in (source, alias):
+            blocked = runner.invoke(app, [*command, "--output", str(target)])
+            assert blocked.exit_code == 2 and "separate" in blocked.output
+            assert target.read_bytes() == original
+
+
+def test_otel_import_invalid_preserves_destination(tmp_path: Path) -> None:
+    source = tmp_path / "invalid.json"
+    source.write_text(
+        json.dumps(
+            [
+                {
+                    "tool_name": "sk-sensitive",
+                    "startTimeUnixNano": "100",
+                    "endTimeUnixNano": "99",
+                }
+            ]
+        )
+    )
+    target = tmp_path / "existing.json"
+    target.write_text("original")
+    result = runner.invoke(
+        app, ["import", str(source), "--format", "otel", "--output", str(target)]
+    )
+    assert result.exit_code == 2 and "sk-sensitive" not in result.output
+    assert target.read_text() == "original"

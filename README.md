@@ -404,7 +404,7 @@ Prefix each subcommand with `evaltrace`. Invalid CLI arguments generally exit wi
 | `compare-many` | Rank runs against one baseline | `0` all pass · `1` any failure · `2` error |
 | `run` | Compare directories by filename | `0` pass · `1` failure or missing pair · `2` error |
 | `proxy` | Forward, record, or replay MCP calls | Server exit status or `0` on HTTP or offline client EOF · `2` setup error |
-| `import` · `export` | Convert JSONL or generate Mermaid | `0` success · `2` error |
+| `import` · `export` | Convert JSONL or OTLP JSON, or generate Mermaid | `0` success · `2` error |
 | `pytest --evaltrace-mode=…` | Apply a cassette to a test | pytest exit status |
 
 ### Setup and shell completion
@@ -500,10 +500,14 @@ evaltrace proxy --url http://127.0.0.1:8000/mcp --record cassettes/remote.json
 evaltrace proxy --replay cassettes/mcp.json
 evaltrace export cassettes/baseline.json --format jsonl --output calls.jsonl
 evaltrace import calls.jsonl --output restored.json
+evaltrace import spans.json --format otel --output cassettes/tools.json
+evaltrace export cassettes/tools.json --format otel --output trace.json
 evaltrace export restored.json --format mermaid --output trace.mmd
 ```
 
-Run each proxy command separately from an MCP client. See [MCP setup](#zero-code-mcp-proxy) for upstream requirements. Import requires `--output`. Export accepts `jsonl` or `mermaid` and defaults to stdout. JSONL uses one tool call per line. Both `latency` and `latency_ms` use milliseconds. Run metadata travels in `_evaltrace` on the first line. Keep the original cassette for MCP discovery.
+Run each proxy command separately from an MCP client. See [MCP setup](#zero-code-mcp-proxy) for upstream requirements. Import requires `--output` and defaults to `--format jsonl`. Export accepts `jsonl`, `otel`, or `mermaid` and defaults to stdout. JSONL uses one tool call per line. Both `latency` and `latency_ms` use milliseconds. Run metadata travels in `_evaltrace` on the first line. Keep the original cassette for MCP discovery.
+
+OpenTelemetry import reads OTLP JSON `resourceSpans` or flat span arrays in file order. It extracts tool calls, sums their reported usage, and applies project redaction rules before saving. Export writes a new trace with redacted tool attributes. Keep the original cassette for credential fingerprints and the original trace for unrelated spans and parent relationships.
 
 </details>
 

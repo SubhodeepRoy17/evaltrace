@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import time
@@ -13,7 +14,9 @@ from .adapters import (
     JsonlError,
     export_jsonl,
     export_mermaid,
+    export_otel,
     import_jsonl,
+    import_otel,
     merge_cassettes,
 )
 from .agent import run_script
@@ -531,23 +534,40 @@ def redact(
         raise typer.Exit(2) from exc
 
 
+class ImportFormat(str, Enum):
+    jsonl = "jsonl"
+    otel = "otel"
+
+
 class ExportFormat(str, Enum):
+    otel = "otel"
     jsonl = "jsonl"
     mermaid = "mermaid"
 
 
 @app.command("import")
-def import_log(input_path: Path, output: Path = typer.Option(..., "--output")) -> None:
-    """Convert a JSONL tool log to a cassette."""
+def import_log(
+    input_path: Path,
+    output: Path = typer.Option(..., "--output"),
+    format: ImportFormat = typer.Option(ImportFormat.jsonl, "--format"),
+) -> None:
+    """Convert a JSONL tool log or OTLP JSON trace to a cassette."""
     try:
-        _check_output(output, input_path)
-        cassette = import_jsonl(input_path)
+        _check_output(output, input_path, Path("evaltrace.yaml"))
+        cassette = (
+            import_otel(input_path)
+            if format == ImportFormat.otel
+            else import_jsonl(input_path)
+        )
         _replace_file(output, cassette.model_dump_json(indent=2) + "\n")
     except (OSError, JsonlError) as exc:
         typer.echo(
             f"Cannot import log: {_input_error(exc) if isinstance(exc, OSError) else exc}",
             err=True,
         )
+        raise typer.Exit(2) from exc
+    except (ValueError, yaml.YAMLError) as exc:
+        typer.echo("Cannot import trace. Check the input and policy.", err=True)
         raise typer.Exit(2) from exc
 
 
@@ -557,12 +577,17 @@ def export_trace(
     format: ExportFormat = typer.Option(..., "--format"),
     output: Path | None = typer.Option(None, "--output"),
 ) -> None:
-    """Write JSONL or a Mermaid sequence diagram to stdout or a file."""
+    """Write OTLP JSON, JSONL or a Mermaid sequence diagram to stdout or a file."""
     try:
         _check_output(output, cassette_path, Path("evaltrace.yaml"))
-        cassette = sanitize(load_json(cassette_path), project_policy().patterns)
-        render = export_jsonl if format == ExportFormat.jsonl else export_mermaid
-        content = render(cassette)
+        cassette = load_json(cassette_path)
+        if format == ExportFormat.otel:
+            content = (
+                json.dumps(export_otel(cassette), indent=2, allow_nan=False) + "\n"
+            )
+        else:
+            render = export_jsonl if format == ExportFormat.jsonl else export_mermaid
+            content = render(sanitize(cassette, project_policy().patterns))
         if output is None:
             typer.echo(content, nl=False)
         else:

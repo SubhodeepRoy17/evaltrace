@@ -6,7 +6,9 @@ import pytest
 from evaltrace.adapters import (
     export_jsonl,
     export_mermaid,
+    export_otel,
     import_jsonl,
+    import_otel,
     merge_cassettes,
 )
 from evaltrace.diff import diff_cassettes
@@ -111,3 +113,177 @@ def test_merged_cost_at_policy_limit(tmp_path: Path) -> None:
     assert summary.cost_delta_pct == 20
     assert summary.candidate_cost_usd == merged.metadata.total_cost_usd == 0.30
     assert collect_stats(after, Policy()).total_cost_usd == 0.30
+
+
+def test_otel_nested_usage_precision_and_redaction(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("evaltrace.yaml").write_text("custom_redaction_patterns: ['tenant-[0-9]+']")
+    span = {
+        "spanId": "00000000000000ab",
+        "name": "execute_tool fetch",
+        "startTimeUnixNano": "1700000000123456789",
+        "endTimeUnixNano": "1700000000124691356",
+        "attributes": [
+            {"key": "gen_ai.tool.name", "value": {"stringValue": "fetch"}},
+            {
+                "key": "gen_ai.tool.call.arguments",
+                "value": {
+                    "stringValue": json.dumps(
+                        {"nested": [{"password": "private123", "key": "sk-leakedKey"}]}
+                    )
+                },
+            },
+            {
+                "key": "gen_ai.tool.call.result",
+                "value": {
+                    "kvlistValue": {
+                        "values": [
+                            {
+                                "key": "items",
+                                "value": {
+                                    "arrayValue": {
+                                        "values": [
+                                            {"stringValue": "tenant-123"},
+                                            {"intValue": "4"},
+                                        ]
+                                    }
+                                },
+                            }
+                        ]
+                    }
+                },
+            },
+            {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "11"}},
+            {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "3"}},
+            {"key": "gen_ai.usage.cost_usd", "value": {"doubleValue": 0.015}},
+        ],
+        "status": {"code": 2, "message": "Bearer rawSecret"},
+    }
+    source = Path("trace.json")
+    source.write_text(
+        json.dumps(
+            {
+                "resourceSpans": [
+                    {
+                        "scopeSpans": [
+                            {"spans": [{"name": "GET /api"}]},
+                            {"spans": [span]},
+                        ]
+                    }
+                ]
+            }
+        )
+    )
+    cassette = import_otel(source)
+    (event,) = cassette.events
+    assert event.tool_name == "fetch" and event.id == span["spanId"]
+    assert event.timestamp.isoformat() == "2023-11-14T22:13:20.123456+00:00"
+    assert event.latency_ms == 1.234567
+    assert event.result == {"items": ["[REDACTED]", 4]}
+    assert event.error == "[REDACTED]"
+    assert cassette.metadata.total_tokens == 14
+    assert cassette.metadata.total_cost_usd == 0.015
+    for raw in ("private123", "sk-leakedKey", "tenant-123", "rawSecret"):
+        assert raw not in cassette.model_dump_json()
+    exported = export_otel(cassette)
+    (saved,) = exported["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    for key in ("startTimeUnixNano", "endTimeUnixNano", "name"):
+        assert saved[key] == span[key]
+    assert saved["status"] == {"code": 2, "message": "[REDACTED]"}
+    source.write_text(json.dumps(exported))
+    assert import_otel(source) == cassette
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_otel_flat_spans(tmp_path: Path, wrapped: bool) -> None:
+    spans = [
+        {"name": "other"},
+        {
+            "name": "invoke",
+            "attributes": {
+                "tool.name": "find",
+                "tool.args": '{"n":2}',
+                "tool.result": "false",
+                "total_tokens": 10,
+                "cost_usd": 0.1,
+            },
+            "status": {"code": 1},
+        },
+        {
+            "name": "execute_tool write",
+            "attributes": {
+                "gen_ai.tool.call.arguments": {"items": [1, 2]},
+                "cost_usd": 0.2,
+                "tokens": 3,
+            },
+            "status": {"code": "STATUS_CODE_ERROR"},
+            "events": [
+                {"name": "exception", "attributes": {"exception.message": "timeout"}}
+            ],
+        },
+    ]
+    source = tmp_path / "flat.json"
+    source.write_text(json.dumps({"spans": spans} if wrapped else spans))
+    cassette = import_otel(source)
+    first, second = cassette.events
+    assert (
+        first.tool_name == "find" and first.args == {"n": 2} and first.result is False
+    )
+    assert second.tool_name == "write" and second.error == "timeout"
+    assert second.args == {"items": [1, 2]}
+    assert cassette.metadata.total_tokens == 13
+    assert cassette.metadata.total_cost_usd == 0.3
+
+
+def test_export_otel_redacts_raw_cassette_and_round_trips(
+    repeated: str, tmp_path: Path
+) -> None:
+    cassette = load_json(repeated)
+    cassette.metadata.total_tokens = 12
+    first = cassette.events[0]
+    first.args = {"api_key": "privatevalue"}
+    first.result = {"contact": "person@example.org"}
+    first.metadata = {"authorization": "privateHeader"}
+    first.error = "Bearer rawToken"
+    first.args_fingerprint = "a" * 64
+    exported = export_otel(cassette)
+    assert export_otel(cassette) == exported
+    assert first.args["api_key"] == "privatevalue"
+    payload = json.dumps(exported)
+    for secret in (
+        "privatevalue",
+        "person@example.org",
+        "privateHeader",
+        "rawToken",
+        "a" * 64,
+    ):
+        assert secret not in payload
+    spans = exported["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    assert len({s["spanId"] for s in spans}) == 3
+    for span in spans:
+        for field, size in [("spanId", 16), ("traceId", 32)]:
+            assert len(span[field]) == size and int(span[field], 16) > 0
+    assert [s["status"]["code"] for s in spans] == [2, 1, 1]
+    path = tmp_path / "otel.json"
+    path.write_text(payload)
+    restored = import_otel(path)
+    assert restored.metadata == cassette.metadata
+    assert restored.events[1:] == cassette.events[1:]
+    assert restored.events[0].args == {"api_key": "[REDACTED]"}
+
+
+def test_otel_multiple_resources_preserve_ids_and_sum_usage(tmp_path: Path) -> None:
+    path = tmp_path / "batch.json"
+    resources = [{"scopeSpans": [{"spans": [{"name": "root"}]}]}]
+    for name, cost in (("fetch", 0.1), ("store", 0.2)):
+        span = {
+            "spanId": name + "-id",
+            "name": "tool." + name,
+            "attributes": {"total_tokens": 8, "cost_usd": cost},
+        }
+        resources.append({"scopeSpans": [{"spans": [span]}]})
+    path.write_text(json.dumps({"resourceSpans": resources}))
+    cassette = import_otel(path)
+    assert [e.id for e in cassette.events] == ["fetch-id", "store-id"]
+    assert cassette.metadata.total_tokens == 16
+    assert cassette.metadata.total_cost_usd == 0.3
