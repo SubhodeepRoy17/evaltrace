@@ -60,6 +60,19 @@ def main(
     show_help: bool = typer.Option(False, "--help", help="Show this message and exit."),
 ) -> None:
     """Replay agent tool calls deterministically and detect regressions."""
+    if (
+        ctx.invoked_subcommand is None
+        and not show_help
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and not os.environ.get("CI")
+        and os.getenv("TERM") != "dumb"
+    ):
+        from .workspace import launch
+
+        launch(show_brand=not no_banner)
+        raise typer.Exit()
+
     # Handle root help here so --no-banner works in either option order.
     help_requested = show_help or ctx.invoked_subcommand is None
     if not no_banner and (help_requested or ctx.invoked_subcommand == "init"):

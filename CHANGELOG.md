@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.0
+
+- Open a keyboard-driven workspace with `evaltrace` in an interactive terminal. Filter recordings, preview tool latency and errors, and track total calls and cost.
+- Guide recording, replay, comparison, and cassette checks with file pickers, command completion, session history, and scrollable reports.
+- Show optional PyPI update notices with a 24-hour cache. Set `EVALTRACE_NO_UPDATE_CHECK=1` to disable checks. Direct commands, pipes, and CI keep their existing behavior.
+
 ## v1.3.3
 
 - Report changed tool errors in all diff formats, including failures where both results are null. The new `fail_on_error_change` gate defaults to true. Set it to false for advisory reporting.

@@ -20,11 +20,11 @@
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-772953?style=flat-square)](#zero-code-mcp-proxy)
 [![Pytest](https://img.shields.io/badge/Pytest-Plugin-0A83CD?style=flat-square&logo=pytest&logoColor=white)](#pytest-native-mode)
 
-**[Quickstart](#quickstart) · [Python SDK](#python-sdk) · [MCP](#zero-code-mcp-proxy) · [Pytest](#pytest-native-mode) · [Policy](#policy) · [CLI](#terminal-command-reference) · [CI/CD](#cicd) · [Security](#security--privacy-limitations)**
+**[Quickstart](#quickstart) · [Workspace](#terminal-workspace) · [Python SDK](#python-sdk) · [MCP](#zero-code-mcp-proxy) · [Pytest](#pytest-native-mode) · [Policy](#policy) · [CLI](#terminal-command-reference) · [CI/CD](#cicd) · [Security](#security--privacy-limitations)**
 
-![EvalTrace catches a repeated tool call and exits with code 1](https://raw.githubusercontent.com/SubhodeepRoy17/evaltrace/main/docs/evaltrace-diff.gif)
+![EvalTrace workspace showing a cassette list and two failed stock checks](https://raw.githubusercontent.com/SubhodeepRoy17/evaltrace/main/docs/workspace.png)
 
-[What's new in v1.3.3](CHANGELOG.md#v133) · [Contributing](#contributing)
+[What's new in v1.4.0](CHANGELOG.md#v140) · [Contributing](#contributing)
 
 </div>
 
@@ -101,6 +101,44 @@ Argument diffs
 ```
 
 This example deliberately exits **1**. Use the same comparison in [CI](#cicd) or save a self-contained report with `--format html --output report.html`.
+
+<details>
+<summary>Watch the terminal diff catch a regression</summary>
+
+![EvalTrace catches a repeated tool call and exits with code 1](https://raw.githubusercontent.com/SubhodeepRoy17/evaltrace/main/docs/evaltrace-diff.gif)
+
+</details>
+
+## Terminal workspace
+
+Run `evaltrace` in your project directory. The workspace finds JSON recordings under `cassettes/` and `tests/cassettes/`. Type part of a filename to filter, then use ↑ and ↓ to preview tool latency and errors. Press **Enter** to inspect a run or **F3** to pick a baseline and candidate.
+
+| Shortcut | Action |
+| --- | --- |
+| F1 or `/help` | Browse commands. Press Tab to complete commands, flags and suggested paths. |
+| F2 or `/record` | Enter a script and arguments such as `agent.py A12`, then choose a new JSON file. |
+| `/replay` | Pick a cassette, then enter a script and arguments. |
+| F3 or `/diff` | Compare two recordings and see the policy verdict and exit code. |
+| F4 or `/doctor` | Check a recording for schema errors and sensitive data. |
+| `/benchmark` | Pick a baseline to rank the other recordings with `compare-many`. |
+| `/refresh` | Rescan recordings after changes on disk. |
+| Ctrl+P / Ctrl+N | Recall commands from this session. |
+| PgUp / PgDn | Scroll a report. |
+| Esc / Ctrl+C | Go back or cancel a running command. |
+| Ctrl+D or `/exit` | Close the workspace. |
+
+You can also enter commands with explicit paths inside the workspace.
+
+```text
+/stats cassettes
+/diff cassettes/baseline.json cassettes/candidate.json --format html --output report.html
+```
+
+Run only trusted scripts. Both record and replay execute your Python script with standard input closed. Code outside traced tools still runs live. Use a separate terminal for `evaltrace proxy` and `evaltrace diff --watch`.
+
+**Update notices.** The workspace checks PyPI in the background and caches a successful version lookup for 24 hours. It sends no cassette data and never installs updates. Use `/update` to check again or set `EVALTRACE_NO_UPDATE_CHECK=1` to disable checks. To upgrade, exit and run `python -m pip install --upgrade evaltrace`.
+
+Direct commands and `evaltrace --help` skip the workspace and update check. With CI set or input or output redirected, bare `evaltrace` prints help. Set `NO_COLOR=1` for monochrome output.
 
 ## Python SDK
 
@@ -350,7 +388,7 @@ Prefix each subcommand with `evaltrace`. Invalid CLI arguments generally exit wi
 
 | Command | Purpose | CI Exit Code |
 | --- | --- | --- |
-| `evaltrace` · `version` | Show help or the installed version | `0` |
+| `evaltrace` · `version` | Open the workspace (help in CI or pipes) or show the installed version | `0` |
 | `init` · `init --project` | Create a policy or scaffold a repository | `0` success · `1` setup failed or plain init found a policy |
 | `record` · `replay` | Run a Python script with traced tools | `0` success · `1` mismatch · `2` input error · numeric script exit codes propagate |
 | `doctor` | Validate schema and scan for leaks | `0` clean or PII warning · `1` secret or validation/read error |
@@ -387,7 +425,7 @@ my-agent/
 └── .github/workflows/evaltrace.yml
 ```
 
-The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.3.3`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
+The generated PR workflow pins EvalTrace to the installed version (for example, `evaltrace==1.4.0`). Update the pin in the workflow when upgrading. Re-running `init --project` preserves existing workflows.
 
 The workflow checks top-level `cassettes/*.json` files with `doctor`, compares matching names against the base branch, and flags removed recordings. It accepts an empty directory. Review and redact traces before committing them.
 
@@ -498,20 +536,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: SubhodeepRoy17/evaltrace@v1.3.3
+      - uses: SubhodeepRoy17/evaltrace@v1.4.0
         id: evaltrace
         with:
           baseline_dir: cassettes/baseline.json
           candidate_dir: cassettes/candidate.json
           policy_path: evaltrace.yaml
-          evaltrace_version: '1.3.3'
+          evaltrace_version: '1.4.0'
           comment_on_pr: 'true'
           fail_on_regression: 'true'
 ```
 
 All six inputs are optional. For a suite, set the path inputs to directories such as `suite/baseline` and `suite/candidate`. Two directories select `evaltrace run`, and two files select `evaltrace diff`. A missing default policy uses built-in settings.
 
-**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.3.3` action defaults to EvalTrace `1.3.3`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
+**Versioning.** The action reference selects the workflow code. Pin it to a reviewed commit for reproducible builds. The existing `v1.0.0` action tag uses the older file-only interface. The `v1.4.0` action defaults to EvalTrace `1.4.0`. Set `evaltrace_version` to pin the CLI independently. Use `evaltrace_version: 'latest'` only for automatic CLI upgrades.
 
 The [action](action.yml) writes a Markdown job summary and updates one bot comment on same-repository PRs. Fork PRs and jobs without comment permissions still get the summary. Set `comment_on_pr: 'false'` to skip comments and omit the write permission.
 
@@ -525,7 +563,7 @@ Add these four lines to `.pre-commit-config.yaml`. If you already have a `repos:
 ```yaml
 repos:
   - repo: https://github.com/SubhodeepRoy17/evaltrace
-    rev: v1.3.3
+    rev: v1.4.0
     hooks: [{id: evaltrace-doctor}]
 ```
 
