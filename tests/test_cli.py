@@ -1082,3 +1082,151 @@ def test_otel_import_invalid_preserves_destination(tmp_path: Path) -> None:
     )
     assert result.exit_code == 2 and "sk-sensitive" not in result.output
     assert target.read_text() == "original"
+
+
+def test_update_baseline_preview_cancel_and_accept(suite: list[str]) -> None:
+    old, new = Path("old"), Path("new")
+    (old / "retired.json").write_bytes((old / "large.json").read_bytes())
+    (new / "sk-newCandidate.json").write_bytes((new / "small.json").read_bytes())
+    Path("strict.yaml").write_text("fail_on_argument_change: true")
+    args = ["update-baseline", *suite[1:], "--policy", "strict.yaml"]
+    before = {p.name: p.read_bytes() for p in old.iterdir()}
+    for extra, answer in [(["--dry-run"], "y\n"), ([], "n\n"), ([], "\n")]:
+        result = runner.invoke(app, [*args, *extra], input=answer)
+        assert result.exit_code == 0, result.output
+        assert all(
+            value in result.output
+            for value in ("New: 1", "Updated: 1", "Unchanged: 1", "Policy-failing: 1")
+        )
+        assert "sk-newCandidate" not in result.output
+        assert {p.name: p.read_bytes() for p in old.iterdir()} == before
+    stamp = (old / "large.json").stat().st_mtime_ns
+    result = runner.invoke(app, args, input="y\n")
+    assert result.exit_code == 0 and "Promoted 2" in result.output
+    for source in new.glob("*.json"):
+        assert (old / source.name).read_bytes() == source.read_bytes()
+    assert (old / "large.json").stat().st_mtime_ns == stamp
+    assert (old / "retired.json").read_bytes() == before["retired.json"]
+    again = runner.invoke(app, args)
+    assert again.exit_code == 0 and "Unchanged: 3" in again.output
+
+
+def test_update_baseline_yes_and_preflight(suite: list[str]) -> None:
+    args = ["update-baseline", "fresh", "new", "--yes"]
+    bad = Path("new/sk-privateFile.json")
+    bad.write_text('{"password":"privateValue"}')
+    result = runner.invoke(app, args)
+    assert result.exit_code == 2 and not Path("fresh").exists()
+    assert "privateValue" not in result.output and "privateFile" not in result.output
+    bad.unlink()
+    accepted = runner.invoke(app, args)
+    assert accepted.exit_code == 0 and "New: 2" in accepted.output
+    assert Path("fresh/small.json").read_bytes() == Path("new/small.json").read_bytes()
+    assert runner.invoke(app, ["update-baseline", "new", "new", "--yes"]).exit_code == 2
+    shared = Path("fresh/small.json")
+    shared.unlink()
+    shared.hardlink_to(Path("new/small.json"))
+    assert runner.invoke(app, args).exit_code == 2
+
+
+def test_update_baseline_changed_during_prompt(suite: list[str], monkeypatch) -> None:
+    def replace_candidate(*args, **kwargs):
+        Path("new/large.json").write_text("changed")
+        return True
+
+    monkeypatch.setattr("typer.confirm", replace_candidate)
+    before = Path("old/small.json").read_bytes()
+    result = runner.invoke(app, ["update-baseline", *suite[1:]])
+    assert result.exit_code == 2 and Path("old/small.json").read_bytes() == before
+
+
+def test_prune_references_redaction_and_confirmation(
+    baseline: str, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    folder = Path("cassettes")
+    for name in (
+        "referenced",
+        "workflow",
+        "test_auto[42]",
+        "orphan",
+        "nested/tenant-123",
+        "sk-privateFile",
+    ):
+        save_json(load_json(baseline), folder / f"{name}.json")
+    (folder / "unrelated.json").write_text("{}")
+    (folder / "invalid.json").write_text("invalid")
+    Path("spec").mkdir()
+    Path("spec/test_agent.py").write_text(
+        'def test_auto(evaltrace_cassette):\n    replay("cassettes/referenced.json")'
+    )
+    Path(".github/workflows").mkdir(parents=True)
+    Path(".github/workflows/quality.yml").write_text(
+        "run: evaltrace doctor cassettes/workflow.json"
+    )
+    Path("evaltrace.yaml").write_text("custom_redaction_patterns: ['tenant-[0-9]+']")
+    args = ["prune", str(folder), "--tests-dir", "spec"]
+    before = set(folder.rglob("*.json"))
+    for extra, answer in [([], "y\n"), (["--dry-run"], "y\n"), (["--delete"], "n\n")]:
+        result = runner.invoke(app, [*args, *extra], input=answer)
+        assert result.exit_code == 0, result.output
+        assert "orphan.json" in result.output and "nested/[REDACTED]" in result.output
+        assert "Potentially orphaned cassettes: 3" in result.output
+        assert all(
+            name not in result.output
+            for name in (
+                "referenced",
+                "workflow",
+                "test_auto",
+                "privateFile",
+                "tenant-123",
+                "unrelated",
+                "invalid",
+            )
+        )
+        assert set(folder.rglob("*.json")) == before
+    assert (
+        runner.invoke(app, [*args, "--delete", "--dry-run"], input="y\n").exit_code == 2
+    )
+    confirmed = runner.invoke(app, [*args, "--delete"], input="y\n")
+    assert confirmed.exit_code == 0, confirmed.output
+    assert before - set(folder.rglob("*.json")) == {
+        folder / "orphan.json",
+        folder / "nested/tenant-123.json",
+        folder / "sk-privateFile.json",
+    }
+
+
+def test_prune_rechecks_references_before_deleting(
+    baseline: str, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("tests").mkdir()
+    target = Path("cassettes/orphan.json")
+    save_json(load_json(baseline), target)
+
+    def add_reference(*args, **kwargs):
+        Path("tests/test_use.py").write_text('replay("orphan.json")')
+        return True
+
+    monkeypatch.setattr("typer.confirm", add_reference)
+    result = runner.invoke(app, ["prune", "cassettes", "--delete"])
+    assert result.exit_code == 2 and target.exists()
+
+
+def test_prune_protects_workflow_suites_and_globs(
+    baseline: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path(".github/workflows").mkdir(parents=True)
+    Path(".github/workflows/test.yaml").write_text(
+        "run: evaltrace run cassettes/old cassettes/new\n"
+        "baseline_dir: cassettes/golden\n"
+        "run: evaltrace doctor cassettes/group/*.json\n"
+    )
+    for folder in ("old", "new", "golden", "group", "unused"):
+        save_json(load_json(baseline), f"cassettes/{folder}/test.json")
+    result = runner.invoke(app, ["prune", "cassettes"])
+    assert result.exit_code == 0, result.output
+    assert "Potentially orphaned cassettes: 1" in result.output
+    assert "unused/test.json" in result.output

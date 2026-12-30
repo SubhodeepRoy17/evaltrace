@@ -35,6 +35,7 @@ from .formatters import (
     format_suite_terminal,
     format_terminal,
 )
+from .hygiene import apply_updates, orphan_candidates, plan_updates
 from .mcp_proxy import MissingLifecycleError, run_proxy
 from .policy import project_policy
 from .privacy import Redactor, sanitize, scan
@@ -289,6 +290,96 @@ def run(
         OutputFormat.json: format_json,
     }[format]
     _write_report(render(report), output, report.passed)
+
+
+@app.command("update-baseline")
+def update_baseline(
+    baseline_dir: Path,
+    candidate_dir: Path,
+    policy: Path | None = typer.Option(
+        None, "--policy", help="Defaults to evaltrace.yaml if present."
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", help="Accept all changes, including policy failures."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview without writing or prompting."
+    ),
+) -> None:
+    """Review and promote new or changed candidate cassettes by filename."""
+    try:
+        _check_output(baseline_dir, candidate_dir)
+        rules = load_policy(policy) if policy else project_policy()
+        updates = plan_updates(baseline_dir, candidate_dir, rules)
+        for item in updates:
+            _check_output(item.target, item.source, policy or Path("evaltrace.yaml"))
+        new = sum(item.before is None for item in updates)
+        changed = sum(item.changed for item in updates)
+        failed = sum(item.failed for item in updates)
+        typer.echo(
+            f"New: {new}  Updated: {changed - new}  Unchanged: {len(updates) - changed}  Policy-failing: {failed}"
+        )
+        if dry_run or not changed:
+            typer.echo("No files written.")
+            return
+        if not yes and not typer.confirm(
+            "Promote all changes, including any policy failures?", default=False
+        ):
+            typer.echo("Cancelled. No files written.")
+            return
+        apply_updates(updates)
+        typer.echo(f"Promoted {changed} cassette(s).")
+    except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
+        typer.echo(
+            "Cannot update baseline. Check directories, file aliases, cassette data and policy.",
+            err=True,
+        )
+        raise typer.Exit(2) from exc
+
+
+@app.command()
+def prune(
+    cassette_dir: Path,
+    tests_dir: Path = typer.Option(Path("tests"), "--tests-dir"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview only (default)."),
+    delete: bool = typer.Option(
+        False, "--delete", help="Prompt before deleting listed cassettes."
+    ),
+) -> None:
+    """List possible orphan cassettes using static test and workflow references."""
+    if dry_run and delete:
+        raise typer.BadParameter("Choose --dry-run or --delete.")
+    try:
+        safe = Redactor(project_policy().patterns)
+        orphans = orphan_candidates(cassette_dir, tests_dir)
+        typer.echo(f"Potentially orphaned cassettes: {len(orphans)}")
+        for path in sorted(orphans):
+            relative = path.relative_to(cassette_dir)
+            # Match anchored custom patterns against stems and path components too.
+            parts = [safe.text(part) for part in relative.parent.parts]
+            parts.append(safe.text(safe.text(relative.stem) + relative.suffix))
+            label = safe.text("/".join(parts))
+            typer.echo("  " + "".join(c if c.isprintable() else " " for c in label))
+        if not orphans or not delete:
+            typer.echo("Dry run. No files deleted.")
+            return
+        if not typer.confirm(
+            "Dynamic references may be missed. Delete the listed cassettes?",
+            default=False,
+        ):
+            typer.echo("Cancelled. No files deleted.")
+            return
+        if orphans != orphan_candidates(cassette_dir, tests_dir):
+            raise ValueError("Review changed")
+        for path in orphans:
+            path.unlink()
+        typer.echo(f"Deleted {len(orphans)} cassette(s).")
+    except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
+        typer.echo(
+            "Cannot prune. Check the directories, policy and files for changes.",
+            err=True,
+        )
+        raise typer.Exit(2) from exc
 
 
 class LeaderboardFormat(str, Enum):

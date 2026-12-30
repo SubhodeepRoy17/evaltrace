@@ -404,6 +404,7 @@ Prefix each subcommand with `evaltrace`. Invalid CLI arguments generally exit wi
 | `compare-many` | Rank runs against one baseline | `0` all pass · `1` any failure · `2` error |
 | `run` | Compare directories by filename | `0` pass · `1` failure or missing pair · `2` error |
 | `proxy` | Forward, record, or replay MCP calls | Server exit status or `0` on HTTP or offline client EOF · `2` setup error |
+| `update-baseline` · `prune` | Review baseline changes or potential orphans | `0` success or declined · `2` invalid input |
 | `import` · `export` | Convert JSONL or OTLP JSON, or generate Mermaid | `0` success · `2` error |
 | `pytest --evaltrace-mode=…` | Apply a cassette to a test | pytest exit status |
 
@@ -463,6 +464,19 @@ evaltrace merge cassettes/baseline.json cassettes/candidate.json --output merged
 - `doctor --quiet` prints only warnings or errors. `redact` prints JSON unless you choose `--output` or `--in-place`. Only `redact` accepts a policy override in this group.
 - `inspect` scales latency bars to the slowest call. `--full` expands masked previews. `stats` summarizes tool usage, latency, recorded tokens, costs, and loops.
 - `merge` requires at least two files. It renumbers events in input order and sums usage. It preserves event payloads and omits MCP discovery exchanges.
+
+### Maintain cassettes
+
+```bash
+evaltrace update-baseline suite/baseline suite/candidate --policy evaltrace.yaml --dry-run
+evaltrace update-baseline suite/baseline suite/candidate
+evaltrace prune cassettes --tests-dir tests --dry-run
+evaltrace prune cassettes --delete
+```
+
+`update-baseline` pairs top-level JSON files by name. The preview counts policy failures among matched pairs. Confirmation or `--yes` copies all new and changed candidates, including failures, with an atomic replacement per file. Baseline-only files stay in place. Copies preserve the original contents, so review sensitive data before promoting.
+
+`prune` previews potential orphans by default. It searches test sources and GitHub workflows for static references, including pytest fixture names. Dynamic paths can be missed. Review the list before using `--delete`, which also asks for confirmation.
 
 ### Compare, watch, and rank runs
 
